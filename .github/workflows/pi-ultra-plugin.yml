@@ -1,0 +1,298 @@
+name: Pi Ultra plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag to build and release (leave empty for a dev build of the selected ref)
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test ./...
+      - run: go vet ./...
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+      - name: Scan tracked files for secrets
+        shell: pwsh
+        run: |
+          $patterns = @(
+            '(?i)(refresh[_-]?token|client[_-]?secret|access[_-]?token)\s*[=:]\s*["'']?[A-Za-z0-9_./+=-]{40,}',
+            'ya29\.[A-Za-z0-9_.-]{30,}',
+            '1//[A-Za-z0-9_.-]{30,}',
+            'GOCSPX-[A-Za-z0-9_.-]{20,}'
+          )
+          $trackedFiles = git ls-files | Where-Object { $_ -ne 'go.sum' -and (Test-Path -LiteralPath $_) }
+          $findings = foreach ($file in $trackedFiles) {
+            Select-String -LiteralPath $file -Pattern $patterns
+          }
+          if ($findings) {
+            $findings | ForEach-Object { "{0}:{1}" -f $_.Path, $_.LineNumber }
+            throw 'Potential secret found in tracked files.'
+          }
+
+  prepare-release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag=""
+          if [[ -n "$INPUT_TAG" ]]; then tag="$INPUT_TAG"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [[ -n "$tag" && "$tag" != v* ]]; then echo "tag must start with v: $tag" >&2; exit 1; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create draft release
+        if: steps.resolve.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --verify-tag \
+              --title "Pi Ultra plugin $TAG" \
+              --generate-notes
+          fi
+
+  windows-amd64:
+    needs: prepare-release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          $env:CGO_ENABLED = '1'
+          $version = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart('v') } else { "dev-$((git rev-parse HEAD).Substring(0,7))" }
+          go build -trimpath -buildmode=c-shared `
+            -ldflags "-X main.pluginVersion=$version" `
+            -o package/pi-ultra-cpa.dll ./cmd/pi-ultra-plugin
+          $stamped = [System.IO.File]::ReadAllText('package/pi-ultra-cpa.dll', [System.Text.Encoding]::ASCII)
+          if (-not $stamped.Contains($version)) { throw "pi-ultra-cpa.dll is missing stamped version $version" }
+          $hash = (Get-FileHash -Algorithm SHA256 package/pi-ultra-cpa.dll).Hash.ToLowerInvariant()
+          "$hash  pi-ultra-cpa.dll`n" | Set-Content -NoNewline -Encoding ascii package/pi-ultra-cpa.dll.sha256
+          Compress-Archive -Path package/* -DestinationPath pi-ultra-cpa-windows-amd64.zip
+          $archiveHash = (Get-FileHash -Algorithm SHA256 pi-ultra-cpa-windows-amd64.zip).Hash.ToLowerInvariant()
+          "$archiveHash  pi-ultra-cpa-windows-amd64.zip`n" | Set-Content -NoNewline -Encoding ascii pi-ultra-cpa-windows-amd64.zip.sha256
+          if ($env:RELEASE_TAG) {
+            $storeZip = "pi-ultra-cpa_${version}_windows_amd64.zip"
+            Compress-Archive -Path package/* -DestinationPath $storeZip
+            $storeHash = (Get-FileHash -Algorithm SHA256 $storeZip).Hash.ToLowerInvariant()
+            "$storeHash  $storeZip`n" | Set-Content -NoNewline -Encoding ascii "$storeZip.sha256"
+          }
+          foreach ($sum in Get-ChildItem -Path package/*.sha256, *.sha256) {
+            $bytes = [System.IO.File]::ReadAllBytes($sum.FullName)
+            if ($bytes -contains 13 -or $bytes[-1] -ne 10) { throw "$($sum.Name) must end its entry with LF only" }
+          }
+      - name: Upload release assets
+        if: env.RELEASE_TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          gh release upload $env:RELEASE_TAG `
+            pi-ultra-cpa-windows-amd64.zip pi-ultra-cpa-windows-amd64.zip.sha256 `
+            "pi-ultra-cpa_${version}_windows_amd64.zip" "pi-ultra-cpa_${version}_windows_amd64.zip.sha256" `
+            --repo $env:GITHUB_REPOSITORY --clobber
+
+  linux:
+    needs: prepare-release
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            cc: gcc
+          - arch: arm64
+            cc: aarch64-linux-gnu-gcc
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install ARM64 cross compiler
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build package
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "1"
+          CC: ${{ matrix.cc }}
+        run: |
+          mkdir -p package
+          version="dev-$(git rev-parse --short=7 HEAD)"
+          if [[ -n "$RELEASE_TAG" ]]; then version="${RELEASE_TAG#v}"; fi
+          go build -trimpath -buildmode=c-shared \
+            -ldflags "-X main.pluginVersion=$version" \
+            -o package/pi-ultra-cpa.so ./cmd/pi-ultra-plugin
+          strings package/pi-ultra-cpa.so | grep -Fq "$version"
+          nm -D package/pi-ultra-cpa.so | grep -Fq 'cliproxy_plugin_init'
+          sha256sum package/pi-ultra-cpa.so | sed 's#package/##' > package/pi-ultra-cpa.so.sha256
+          tar -C package -czf "pi-ultra-cpa-linux-${GOARCH}.tar.gz" pi-ultra-cpa.so pi-ultra-cpa.h pi-ultra-cpa.so.sha256
+          sha256sum "pi-ultra-cpa-linux-${GOARCH}.tar.gz" > "pi-ultra-cpa-linux-${GOARCH}.tar.gz.sha256"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            store_zip="pi-ultra-cpa_${version}_linux_${GOARCH}.zip"
+            zip -j -q "$store_zip" package/pi-ultra-cpa.so package/pi-ultra-cpa.h package/pi-ultra-cpa.so.sha256
+            sha256sum "$store_zip" > "$store_zip.sha256"
+          fi
+      - name: Upload release assets
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          gh release upload "$RELEASE_TAG" \
+            "pi-ultra-cpa-linux-${GOARCH}.tar.gz" \
+            "pi-ultra-cpa-linux-${GOARCH}.tar.gz.sha256" \
+            "pi-ultra-cpa_${version}_linux_${GOARCH}.zip" \
+            "pi-ultra-cpa_${version}_linux_${GOARCH}.zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  darwin:
+    needs: prepare-release
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            clang_arch: arm64
+          - arch: amd64
+            clang_arch: x86_64
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build package
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "1"
+          CC: clang -arch ${{ matrix.clang_arch }}
+          CLANG_ARCH: ${{ matrix.clang_arch }}
+        run: |
+          mkdir -p package
+          version="dev-$(git rev-parse --short=7 HEAD)"
+          if [[ -n "$RELEASE_TAG" ]]; then version="${RELEASE_TAG#v}"; fi
+          go build -trimpath -buildmode=c-shared \
+            -ldflags "-X main.pluginVersion=$version" \
+            -o package/pi-ultra-cpa.dylib ./cmd/pi-ultra-plugin
+          grep -aFq "$version" package/pi-ultra-cpa.dylib
+          nm -gU package/pi-ultra-cpa.dylib | grep -Fq 'cliproxy_plugin_init'
+          [[ "$(lipo -archs package/pi-ultra-cpa.dylib)" == "$CLANG_ARCH" ]]
+          (cd package && shasum -a 256 pi-ultra-cpa.dylib > pi-ultra-cpa.dylib.sha256)
+          tar -C package -czf "pi-ultra-cpa-darwin-${GOARCH}.tar.gz" pi-ultra-cpa.dylib pi-ultra-cpa.h pi-ultra-cpa.dylib.sha256
+          shasum -a 256 "pi-ultra-cpa-darwin-${GOARCH}.tar.gz" > "pi-ultra-cpa-darwin-${GOARCH}.tar.gz.sha256"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            store_zip="pi-ultra-cpa_${version}_darwin_${GOARCH}.zip"
+            zip -j -q "$store_zip" package/pi-ultra-cpa.dylib package/pi-ultra-cpa.h package/pi-ultra-cpa.dylib.sha256
+            shasum -a 256 "$store_zip" > "$store_zip.sha256"
+          fi
+      - name: Upload release assets
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          gh release upload "$RELEASE_TAG" \
+            "pi-ultra-cpa-darwin-${GOARCH}.tar.gz" \
+            "pi-ultra-cpa-darwin-${GOARCH}.tar.gz.sha256" \
+            "pi-ultra-cpa_${version}_darwin_${GOARCH}.zip" \
+            "pi-ultra-cpa_${version}_darwin_${GOARCH}.zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  release:
+    if: needs.prepare-release.outputs.tag != ''
+    needs: [prepare-release, windows-amd64, linux, darwin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish checksums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir all-sums --pattern '*.sha256'
+          for sum in all-sums/*.sha256; do
+            if grep -q $'\r' "$sum" || [ -n "$(tail -c1 "$sum")" ]; then
+              echo "$sum must end its entry with LF only" >&2
+              exit 1
+            fi
+          done
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums --pattern 'pi-ultra-cpa_*.zip.sha256'
+          awk '{ sub(/\r$/, ""); if (NF) print }' sums/*.sha256 > checksums.txt
+          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            archive="pi-ultra-cpa_${version}_${target}.zip"
+            grep -q " ${archive}\$" checksums.txt || { echo "checksums.txt is missing $archive" >&2; exit 1; }
+          done
+          gh release upload "$TAG" checksums.txt --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
