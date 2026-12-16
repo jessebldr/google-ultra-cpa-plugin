@@ -235,7 +235,7 @@ func WithFileLock(path string, timeout time.Duration, fn func(resolvedPath strin
 	if timeout <= 0 {
 		timeout = defaultLockTimeout
 	}
-	if err := os.MkdirAll(filepath.Dir(resolved), 0o700); err != nil {
+	if err := mkdirAllOwned(filepath.Dir(resolved)); err != nil {
 		return err
 	}
 	lockPath := resolved + ".lock"
@@ -244,6 +244,7 @@ func WithFileLock(path string, timeout time.Duration, fn func(resolvedPath strin
 	for {
 		if err := os.Mkdir(lockPath, 0o700); err == nil {
 			defer func() { _ = os.Remove(lockPath) }()
+			inheritOwner(lockPath)
 			return fn(resolved)
 		} else if !errors.Is(err, os.ErrExist) {
 			return err
@@ -262,14 +263,35 @@ func WithFileLock(path string, timeout time.Duration, fn func(resolvedPath strin
 	}
 }
 
+// mkdirAllOwned works like os.MkdirAll with mode 0700 and gives each directory it creates the owner of its parent.
+func mkdirAllOwned(dir string) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	if parent := filepath.Dir(dir); parent != dir {
+		if err := mkdirAllOwned(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	inheritOwner(dir)
+	return nil
+}
+
 // AtomicWritePrivate writes data to path (following any existing symlink) with mode 0600 via atomic rename.
+// The new file keeps the owner of the file it replaces, or takes the owner of its directory.
 func AtomicWritePrivate(path string, data []byte) error {
 	resolved, err := ResolveTargetPath(path)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(resolved)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirAllOwned(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(resolved)+".tmp-*")
@@ -284,6 +306,10 @@ func AtomicWritePrivate(path string, data []byte) error {
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := keepOwner(tmp, resolved); err != nil {
 		_ = tmp.Close()
 		return err
 	}
