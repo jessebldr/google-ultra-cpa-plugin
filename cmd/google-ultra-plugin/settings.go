@@ -104,8 +104,8 @@ func defaultConfigSnapshot() pluginConfigSnapshot {
 func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (pluginConfigSnapshot, error) {
 	next := defaultConfigSnapshot()
 	next.Generation = prev.Generation + 1
-	// Retain host-discovered auth-dir / proxy-url when CPA sends only the plugin subsection.
-	next.HostAuthDir = prev.HostAuthDir
+	// Do NOT carry prev.HostAuthDir across reconfigurations: CPA may have reloaded auth-dir to a new path,
+	// so live host probing must re-verify HostAuthDir for the new generation unless full host YAML is supplied.
 	next.HostProxyURL = prev.HostProxyURL
 
 	if len(strings.TrimSpace(string(configYAML))) == 0 {
@@ -135,13 +135,12 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 	}
 
 	_, isFullHostConfig := rootMap["plugins"]
-	if authDir := firstNonEmptyTrim(hostRoot.OAuth.AuthDir, hostRoot.AuthDir); authDir != "" {
-		next.HostAuthDir = authDir
-	}
 	if isFullHostConfig {
+		// Accept auth-dir and proxy-url ONLY from a full root CPA config, never from a plugin subsection key.
+		if authDir := firstNonEmptyTrim(hostRoot.OAuth.AuthDir, hostRoot.AuthDir); authDir != "" {
+			next.HostAuthDir = authDir
+		}
 		next.HostProxyURL = firstNonEmptyTrim(hostRoot.Requests.ProxyURL, hostRoot.ProxyURL)
-	} else if hp := firstNonEmptyTrim(hostRoot.Requests.ProxyURL, hostRoot.ProxyURL); hp != "" {
-		next.HostProxyURL = hp
 	}
 
 	var update rawPluginSettings

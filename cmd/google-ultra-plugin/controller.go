@@ -187,11 +187,8 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 	}
 
 	vaultCfg := buildVaultConfig(next)
-	c.vault.Reconfigure(vaultCfg)
-	// Do not create state.json during plugin.register before HostAuthDir is known; only clear stale UI overrides if state.json already exists.
-	if err := c.vault.ClearPersistedConfigOverridesIfPresent(next.EndpointBridgeExplicit != nil, next.AutoRotate != nil); err != nil {
-		return err
-	}
+	// Defer clearing persisted UI overrides in state.json until post-discovery validation succeeds!
+	c.vault.Reconfigure(vaultCfg, next.EndpointBridgeExplicit != nil, next.AutoRotate != nil)
 
 	c.rtMgr.Reconfigure(buildRuntimeOptions(next, vaultCfg))
 	c.pacer.Reconfigure(next.MinTokenInterval, next.MaxTokenInterval)
@@ -265,6 +262,9 @@ func (c *pluginController) probeHostConfigLocked() {
 	}
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
+	if c.vault.IsHostAuthVerified() {
+		return
+	}
 
 	var rnd [16]byte
 	_, _ = cryptorand.Read(rnd[:])
@@ -281,8 +281,11 @@ func (c *pluginController) probeHostConfigLocked() {
 	_ = callHostJSON(pluginabi.MethodHostAuthSave, req, &saved)
 	if savedPath := strings.TrimSpace(saved.Path); savedPath != "" {
 		_ = os.Remove(savedPath)
-		if c.ConfigSnapshot().HostAuthDir == "" {
-			c.NoteHostConfig(pluginapi.HostConfigSummary{AuthDir: filepath.Dir(savedPath)})
+		if !c.vault.IsHostAuthVerified() {
+			c.NoteHostConfig(pluginapi.HostConfigSummary{
+				AuthDir:  filepath.Dir(savedPath),
+				ProxyURL: c.ConfigSnapshot().HostProxyURL,
+			})
 		}
 	} else if authDir := strings.TrimSpace(c.ConfigSnapshot().HostAuthDir); authDir != "" {
 		_ = os.Remove(filepath.Join(authDir, probeName))
@@ -290,7 +293,7 @@ func (c *pluginController) probeHostConfigLocked() {
 }
 
 func (c *pluginController) ValidateStorageSafety() error {
-	if c.ConfigSnapshot().HostAuthDir == "" && hostAPI.Load() != nil {
+	if hostAPI.Load() != nil && !c.vault.IsHostAuthVerified() {
 		c.ProbeHostConfig()
 	}
 	return c.vault.Config().ValidateNonOverlappingPaths()
@@ -615,7 +618,7 @@ func (c *pluginController) ReconcileCPAProjectionsNow() error {
 }
 
 func (c *pluginController) runOneProjectionPass() error {
-	if c.ConfigSnapshot().HostAuthDir == "" && hostAPI.Load() != nil {
+	if hostAPI.Load() != nil && !c.vault.IsHostAuthVerified() {
 		c.probeHostConfigLocked()
 	}
 	now := clockNow()

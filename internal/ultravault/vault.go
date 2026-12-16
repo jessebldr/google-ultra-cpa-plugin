@@ -427,19 +427,32 @@ type RotationSignal struct {
 
 // Vault is the single authoritative owner of Google AI Ultra accounts across Mode A and Mode B.
 type Vault struct {
-	mu              sync.Mutex
-	cfg             Config
-	ensureHostKnown func()
+	mu                     sync.Mutex
+	cfg                    Config
+	hostAuthVerified       bool
+	pendingClearBridge     bool
+	pendingClearAutoRotate bool
+	ensureHostKnown        func()
 }
 
 func NewVault(cfg Config) *Vault {
-	return &Vault{cfg: cfg}
+	return &Vault{
+		cfg:              cfg,
+		hostAuthVerified: cfg.HostAuthDir != "",
+	}
 }
 
 func (v *Vault) SetHostProbeFunc(fn func()) {
 	v.mu.Lock()
 	v.ensureHostKnown = fn
 	v.mu.Unlock()
+}
+
+func (v *Vault) IsHostAuthVerified() bool {
+	v.mu.Lock()
+	ok := v.hostAuthVerified
+	v.mu.Unlock()
+	return ok
 }
 
 func (v *Vault) CurrentProjectionEpoch() uint64 {
@@ -450,7 +463,7 @@ func (v *Vault) CurrentProjectionEpoch() uint64 {
 
 func (v *Vault) ensureHostDiscovered() {
 	v.mu.Lock()
-	need := v.cfg.HostAuthDir == "" && v.ensureHostKnown != nil
+	need := !v.hostAuthVerified && v.ensureHostKnown != nil
 	fn := v.ensureHostKnown
 	v.mu.Unlock()
 	if need && fn != nil {
@@ -464,10 +477,17 @@ func (v *Vault) Config() Config {
 	return v.cfg
 }
 
-func (v *Vault) Reconfigure(cfg Config) {
+func (v *Vault) Reconfigure(cfg Config, clearBridgeOverride, clearAutoRotateOverride bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.cfg = cfg
+	v.hostAuthVerified = cfg.HostAuthDir != ""
+	if clearBridgeOverride {
+		v.pendingClearBridge = true
+	}
+	if clearAutoRotateOverride {
+		v.pendingClearAutoRotate = true
+	}
 }
 
 func (v *Vault) SetHostAuthDir(hostAuthDir string) error {
@@ -476,41 +496,44 @@ func (v *Vault) SetHostAuthDir(hostAuthDir string) error {
 	if strings.TrimSpace(hostAuthDir) == "" {
 		return nil
 	}
-	// Always store HostAuthDir so subsequent SaveLogin/ActivateInPi/PlanProjections calls fail closed on overlap!
 	v.cfg.HostAuthDir = absClean(hostAuthDir)
+	v.hostAuthVerified = true
 	return v.cfg.ValidateNonOverlappingPaths()
 }
 
-func (v *Vault) ClearPersistedConfigOverridesIfPresent(clearBridge, clearAutoRotate bool) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if _, err := os.Stat(v.statePathLocked()); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+func (v *Vault) applyPendingOverrideClearsLocked(st *State) (bool, error) {
+	if !v.pendingClearBridge && !v.pendingClearAutoRotate {
+		return false, nil
 	}
-	st := v.loadStateLocked()
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return false, err
+	}
 	changed := false
-	if clearBridge && (st.EndpointBridge != nil || st.LastProjectedBridge != nil) {
-		st.EndpointBridge = nil
-		st.ProjectionEpoch++
-		changed = true
+	if v.pendingClearBridge {
+		v.pendingClearBridge = false
+		if st.EndpointBridge != nil {
+			st.EndpointBridge = nil
+			st.ProjectionEpoch++
+			changed = true
+		}
 	}
-	if clearAutoRotate && st.AutoRotate != nil {
-		st.AutoRotate = nil
-		changed = true
+	if v.pendingClearAutoRotate {
+		v.pendingClearAutoRotate = false
+		if st.AutoRotate != nil {
+			st.AutoRotate = nil
+			changed = true
+		}
 	}
-	if !changed {
-		return nil
-	}
-	return v.writeStateLocked(st)
+	return changed, nil
 }
 
 func (v *Vault) EndpointBridgeEnabled() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	st := v.loadStateLocked()
+	if v.pendingClearBridge {
+		return v.cfg.EndpointBridgeDef
+	}
 	return v.effectiveEndpointBridgeLocked(st)
 }
 
@@ -611,10 +634,14 @@ func (v *Vault) SyncHostDisabled(accountID string, projectionEpoch uint64, hostD
 // CommitRefreshCAS atomically persists a token refresh produced by Pi's ModelRuntime ONLY when
 // GrantGeneration still matches expectedGeneration. Returns (false, nil) if a newer re-login or deletion superseded it.
 func (v *Vault) CommitRefreshCAS(accountID string, expectedGeneration uint64, updated PiCredential, now time.Time) (bool, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
 
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return false, err
+	}
 	if err := updated.Validate(); err != nil {
 		return false, err
 	}
@@ -837,11 +864,15 @@ func (v *Vault) ActivateInPi(accountID string, modelsCatalog json.RawMessage, re
 }
 
 func (v *Vault) UpdateMeta(input UpdateMetaInput, now time.Time) (AccountSummary, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
 	id := strings.TrimSpace(input.AccountID)
 
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return AccountSummary{}, err
+	}
 	accounts, st, err := v.reconcileLocked(now)
 	if err != nil {
 		return AccountSummary{}, err
@@ -902,10 +933,34 @@ func (v *Vault) UpdateMeta(input UpdateMetaInput, now time.Time) (AccountSummary
 }
 
 func (v *Vault) Delete(accountID string, removeActiveFromPi bool, now time.Time) error {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
 	id := strings.TrimSpace(accountID)
+
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return err
+	}
+	accFile := filepath.Join(v.accountsDirLocked(), id+".json")
+	if err := v.cfg.validateTargetFile(accFile); err != nil {
+		return err
+	}
+	if err := v.cfg.validateTargetFile(v.statePathLocked()); err != nil {
+		return err
+	}
+
+	var resolvedAuth string
+	var hasResolvedAuth bool
+	if removeActiveFromPi && v.cfg.PiAuthPath != "" && (v.cfg.SyncNativePiExplicit == nil || *v.cfg.SyncNativePiExplicit) {
+		if rPath, resErr := ResolveTargetPath(v.cfg.PiAuthPath); resErr == nil && rPath != "" {
+			if err := v.cfg.validateTargetFile(rPath); err != nil {
+				return err
+			}
+			resolvedAuth = rPath
+			hasResolvedAuth = true
+		}
+	}
 
 	accounts, st, err := v.reconcileLocked(now)
 	if err != nil {
@@ -922,30 +977,27 @@ func (v *Vault) Delete(accountID string, removeActiveFromPi bool, now time.Time)
 		return fmt.Errorf("account %q was not found", id)
 	}
 
-	// Always verify the live native Pi auth.json under its file lock before deleting!
-	// If native Pi was externally switched to another account B, NEVER delete B's credential.
 	if st.SelectedPiAccountID == target.ID || removeActiveFromPi {
 		if v.syncPiActiveLocked(st) && st.SelectedPiAccountID == target.ID && !removeActiveFromPi {
 			return errors.New("switch Pi to another account or confirm signing out Pi's active auth.json before deleting")
 		}
-		if removeActiveFromPi && v.cfg.PiAuthPath != "" && (v.cfg.SyncNativePiExplicit == nil || *v.cfg.SyncNativePiExplicit) {
-			resolvedAuth, resErr := ResolveTargetPath(v.cfg.PiAuthPath)
-			if resErr == nil {
-				if _, statErr := os.Stat(resolvedAuth); statErr == nil {
-					err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
-						cur, ok, readErr := readPiAuthCredential(resolved)
-						if readErr != nil || !ok {
-							return readErr
-						}
-						if cur.Thumbprint() != target.DpopThumbprint {
-							// Another account is now active in native Pi auth.json — adopt/preserve it untouched!
-							return nil
-						}
-						return removePiAuthCredential(resolved)
-					})
-					if err != nil {
+		if hasResolvedAuth {
+			if _, statErr := os.Stat(resolvedAuth); statErr == nil {
+				err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
+					if err := v.cfg.validateTargetFile(resolved); err != nil {
 						return err
 					}
+					cur, ok, readErr := readPiAuthCredential(resolved)
+					if readErr != nil || !ok {
+						return readErr
+					}
+					if cur.Thumbprint() != target.DpopThumbprint {
+						return nil
+					}
+					return removePiAuthCredential(resolved)
+				})
+				if err != nil {
+					return err
 				}
 			}
 		}
@@ -958,8 +1010,7 @@ func (v *Vault) Delete(accountID string, removeActiveFromPi bool, now time.Time)
 		}
 	}
 
-	accFile := filepath.Join(v.accountsDirLocked(), target.ID+".json")
-	if err := os.Remove(accFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(filepath.Join(v.accountsDirLocked(), target.ID+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -1097,6 +1148,7 @@ func (v *Vault) EvaluateAutoRotate(signals map[string]RotationSignal, modelsCata
 // PlanProjections computes the desired Mode A or Mode B CPA projection plan with a monotonic ProjectionEpoch.
 // On Mode A <-> Mode B transitions, ProjectionEpoch increments so CPA's fsnotify hash check always re-evaluates files.
 func (v *Vault) PlanProjections(now time.Time) (ProjectionPlan, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
@@ -1276,16 +1328,19 @@ func (v *Vault) statePathLocked() string {
 }
 
 func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
+	// Never read, auto-adopt, or write private vault files when VaultDir or native Pi paths overlap CPA's auth-dir!
+	if v.cfg.ValidateNonOverlappingPaths() != nil {
+		return nil, State{}, nil
+	}
 	accounts, err := v.loadAccountsLocked()
 	if err != nil {
 		return nil, State{}, err
 	}
 	st := v.loadStateLocked()
-
-	// Never auto-adopt or mirror credentials into an invalid/overlapping vault or Pi destination.
-	if v.cfg.ValidateNonOverlappingPaths() != nil {
-		return accounts, st, nil
+	if cleared, clrErr := v.applyPendingOverrideClearsLocked(&st); clrErr == nil && cleared {
+		_ = v.writeStateLocked(st)
 	}
+
 	if !v.syncPiActiveLocked(st) || strings.TrimSpace(v.cfg.PiAuthPath) == "" {
 		return accounts, st, nil
 	}

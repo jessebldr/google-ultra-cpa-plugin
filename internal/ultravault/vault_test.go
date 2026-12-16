@@ -167,7 +167,7 @@ func TestVaultGenerationCASModeToggleSymlinkExternalPiPreserveAndSecretFreeProje
 		PiModelsStorePath: filepath.Join(sharedDir, "models-store.json"),
 		EndpointBridge:    &bridgeOn,
 		HomeDir:           root,
-	}))
+	}), false, false)
 	if err := vault.Delete(accA.ID, true, now.Add(6*time.Second)); err != nil {
 		t.Fatalf("Delete Alpha: %v", err)
 	}

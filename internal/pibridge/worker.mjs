@@ -246,6 +246,11 @@ async function getAccountRuntime(mods, accountId, grantGeneration, credential) {
   return created.rt;
 }
 
+function parseReqSeq(reqId) {
+  const m = /^g_(\d+)$/.exec(String(reqId || ""));
+  return m ? Number(m[1]) : 0;
+}
+
 const activeStreams = new Map();
 const activeLogins = new Map();
 let shuttingDown = false;
@@ -397,7 +402,7 @@ async function handleRequest(msg) {
       if (!piModules) throw new Error("Worker not initialized");
       if (shuttingDown) throw new Error("Worker is shutting down");
       const controller = new AbortController();
-      activeStreams.set(id, controller);
+      activeStreams.set(id, { ctrl: controller, seq: parseReqSeq(id) });
 
       let lastStatus = 0;
       let lastHeaders = {};
@@ -488,21 +493,27 @@ async function handleRequest(msg) {
     }
 
     case "abort": {
-      const ctrl = activeStreams.get(String(params.target_id || ""));
-      if (ctrl) ctrl.abort();
-      return { aborted: Boolean(ctrl) };
+      const entry = activeStreams.get(String(params.target_id || ""));
+      if (entry) entry.ctrl.abort();
+      return { aborted: Boolean(entry) };
     }
 
     case "abort_all_streams": {
-      const count = activeStreams.size;
-      for (const ctrl of activeStreams.values()) ctrl.abort();
-      activeStreams.clear();
+      const maxSeq = Number(params.max_seq || 0);
+      let count = 0;
+      for (const [sid, entry] of activeStreams.entries()) {
+        if (maxSeq <= 0 || entry.seq <= maxSeq) {
+          entry.ctrl.abort();
+          activeStreams.delete(sid);
+          count++;
+        }
+      }
       return { aborted_count: count };
     }
 
     case "shutdown": {
       shuttingDown = true;
-      for (const ctrl of activeStreams.values()) ctrl.abort();
+      for (const entry of activeStreams.values()) entry.ctrl.abort();
       activeStreams.clear();
       for (const entry of activeLogins.values()) entry.abort();
       activeLogins.clear();
@@ -583,7 +594,7 @@ function handleStdinEOF() {
   if (eofHandled) return;
   eofHandled = true;
   shuttingDown = true;
-  for (const ctrl of activeStreams.values()) ctrl.abort();
+  for (const entry of activeStreams.values()) entry.ctrl.abort();
   for (const entry of activeLogins.values()) entry.abort();
   if (pendingHostCalls.size === 0 && accountRuntimes.size === 0 && accountRuntimePending.size === 0) {
     process.exit(0);

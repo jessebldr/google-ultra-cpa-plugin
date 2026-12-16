@@ -533,14 +533,20 @@ func (w *Worker) sendFrameIfContextLive(ctx context.Context, env wireEnvelope) e
 	return err
 }
 
+// AbortAllStreams synchronously aborts only stream_chat requests allocated at or before the current sequence
+// cutoff, guaranteeing that any stream started after AbortAllStreams returns can never be cancelled by it.
 func (w *Worker) AbortAllStreams() {
 	if !w.Alive() {
+		return
+	}
+	cutoff := w.seq.Load()
+	if cutoff == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var ack map[string]any
-	_ = w.call(ctx, "abort_all_streams", map[string]any{}, nil, &ack)
+	_ = w.call(ctx, "abort_all_streams", map[string]any{"max_seq": cutoff}, nil, &ack)
 }
 
 func (w *Worker) sendFrame(env wireEnvelope) error {
@@ -826,7 +832,7 @@ func (p *Pool) Acquire(ctx context.Context, nodePath, pkgDir string, revision in
 	return created, nil
 }
 
-// AbortAllStreams immediately aborts in-flight stream_chat calls across all warm workers (e.g. on Mode B -> Mode A transition).
+// AbortAllStreams synchronously aborts in-flight streams allocated before this call across all warm workers.
 func (p *Pool) AbortAllStreams() {
 	p.mu.Lock()
 	active := make([]*Worker, 0, len(p.workers))
@@ -836,9 +842,16 @@ func (p *Pool) AbortAllStreams() {
 		}
 	}
 	p.mu.Unlock()
+
+	var wg sync.WaitGroup
 	for _, w := range active {
-		go w.AbortAllStreams()
+		wg.Add(1)
+		go func(wk *Worker) {
+			defer wg.Done()
+			wk.AbortAllStreams()
+		}(w)
 	}
+	wg.Wait()
 }
 
 // QuiesceAndStop closes admission, waits for any in-flight worker starts to finish,
