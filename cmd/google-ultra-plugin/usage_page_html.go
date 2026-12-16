@@ -58,13 +58,22 @@ func renderUsageDashboardHTML(d dashboardViewData) (string, error) {
 		return "", err
 	}
 	rows := make([]accountRow, 0, len(d.Snapshot.Accounts))
+	// The gauge shows the enabled Pi account, else the first enabled one, else any account.
 	var primary accountRow
+	primaryRank := 0
 	for _, a := range d.Snapshot.Accounts {
 		month := d.Telemetry.ByAccount[a.ID].Windows["month"]
 		row := accountRow{a, d.Quotas[a.ID], month.RateLimit429 + month.Allowance429}
 		rows = append(rows, row)
-		if a.ActiveInPi || primary.ID == "" && !a.Disabled {
-			primary = row
+		rank := 1
+		if !a.Disabled {
+			rank = 2
+			if a.ActiveInPi {
+				rank = 3
+			}
+		}
+		if rank > primaryRank {
+			primary, primaryRank = row, rank
 		}
 	}
 	view := struct {

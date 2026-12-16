@@ -66,6 +66,7 @@
   "finish": ["Finish sign-in", "Hoàn tất đăng nhập", "完成登录"],
   "paste": ["Paste the google-ai-ultra entry or Pi auth.json from this machine only.", "Chỉ dán mục google-ai-ultra hoặc nội dung tệp auth.json của Pi trên máy này.", "请仅粘贴本机的 google-ai-ultra 条目或 Pi 的 auth.json 内容。"],
   "importFailed": ["Check the google-ai-ultra entry in auth.json and retry.", "Kiểm tra mục google-ai-ultra trong auth.json rồi thử lại.", "请检查 auth.json 中的 google-ai-ultra 条目后重试。"],
+  "callbackFailed": ["Check the redirect URL and try again. If it still fails, cancel and create a new link.", "Kiểm tra địa chỉ chuyển hướng rồi thử lại. Nếu vẫn lỗi, hãy hủy và tạo liên kết mới.", "请检查重定向网址后重试。如仍失败，请取消并生成新链接。"],
   "loginFailed": ["Sign-in failed. Create a new link and try again.", "Đăng nhập thất bại. Tạo liên kết mới rồi thử lại.", "登录失败。请生成新链接后重试。"],
   "done": ["Account connected. You can close this tab.", "Đã kết nối tài khoản. Bạn có thể đóng thẻ này.", "账号已连接。可以关闭此标签页。"]
 }

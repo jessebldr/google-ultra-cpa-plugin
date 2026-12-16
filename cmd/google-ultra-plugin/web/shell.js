@@ -108,7 +108,7 @@ function openDialog(kind, row = {}) {
   $('#use-pi').hidden = kind === 'edit' || !sync;
   $('#activate').checked = sync && (!row.id || row.active === 'true');
   const disable = $('[data-act=disable]');
-  disable.hidden = row.active === 'true' && sync;
+  disable.hidden = row.active === 'true' && sync && row.disabled !== 'true';
   disable.textContent = row.disabled === 'true' ? t.enable : t.disable;
   for (const id of ['login', 'import', 'edit']) $('#' + id).hidden = kind !== id;
   $('dialog').showModal();
@@ -242,7 +242,7 @@ document.addEventListener('DOMContentLoaded', () => {
       await run(button, act, row);
     } catch (err) {
       if (err.message !== 'key') {
-        message(({submit: t.importFailed, start: t.loginFailed, finish: t.loginFailed})[act] || t.failed);
+        message(({submit: t.importFailed, start: t.loginFailed, finish: t.callbackFailed})[act] || t.failed);
       }
     } finally {
       button.disabled = false;

@@ -57,3 +57,23 @@ func TestDashboardLocalesAndPrivateFields(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardGaugeSkipsDisabledAccounts(t *testing.T) {
+	now := time.Now()
+	data := dashboardViewData{Lang: "en", Now: now}
+	data.Telemetry = ultratelemetry.NewCollector(nil).Collect(data.Snapshot, now)
+	data.Snapshot.Accounts = []ultravault.AccountSummary{
+		{ID: "alpha", Label: "Alpha", ActiveInPi: true, Disabled: true},
+		{ID: "beta", Label: "Beta"},
+	}
+	data.Quotas = map[string]ultratelemetry.AccountQuota{"beta": {Available: true, RemainingPercentage: 87}}
+	body, err := renderUsageDashboardHTML(data)
+	if err != nil || !strings.Contains(body, `stroke-dasharray="87 100"`) {
+		t.Fatalf("gauge must show the enabled account: %v %s", err, body)
+	}
+	data.Snapshot.Accounts = data.Snapshot.Accounts[:1]
+	body, err = renderUsageDashboardHTML(data)
+	if err != nil || strings.Contains(body, messages["en"]["noAccount"]) || !strings.Contains(body, "Alpha") {
+		t.Fatalf("gauge must name the only account even when disabled: %v %s", err, body)
+	}
+}

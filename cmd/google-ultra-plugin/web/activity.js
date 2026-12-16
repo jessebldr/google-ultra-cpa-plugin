@@ -90,7 +90,7 @@ function renderBars(series, requests, now) {
       bar.style.height = `${100 * count / max}%`;
       stack.append(bar);
     }
-    column.append(stack, span(tick.format(start), 'tick'));
+    column.append(stack, span(tick.format(hourly ? start : end), 'tick'));
     const summary = `${t.requests}: ${totals[i].toLocaleString(lang)}`;
     column.setAttribute('aria-label', [range, summary, ...values.map(v => `${v.name}: ${v.count}`)].join(', '));
     function show() {
