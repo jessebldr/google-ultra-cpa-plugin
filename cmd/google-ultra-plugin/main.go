@@ -285,7 +285,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 				{
 					Path:        usageResourcePath,
 					Menu:        "Google Ultra",
-					Description: "Google AI Ultra multi-account control plane, monthly allowance quota, and Official Pi Runtime endpoint bridge.",
+					Description: "Check Google AI Ultra quota and manage Pi accounts.",
 				},
 				{
 					Path:        loginResourcePath,
@@ -354,10 +354,8 @@ func handleManagement(raw []byte) ([]byte, error) {
 		return handleUsageViewRoute(req)
 	case managementBasePath + actionRoutePath:
 		return handleActionRoute(req)
-	case resourceBasePath + usageResourcePath:
+	case resourceBasePath + usageResourcePath, resourceBasePath + loginResourcePath:
 		return handleUsageShell()
-	case resourceBasePath + loginResourcePath:
-		return handleLoginShell()
 	default:
 		return okEnvelope(pluginapi.ManagementResponse{
 			StatusCode: http.StatusNotFound,

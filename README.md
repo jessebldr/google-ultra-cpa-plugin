@@ -1,121 +1,168 @@
-# Google Ultra Plugin for CLIProxyAPI
+# Google AI Ultra for CLIProxyAPI
 
-`google-ultra-cpa` is a cross-platform dynamic plugin for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (`v8.1+`) that connects Google AI Ultra accounts through an unmodified official [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) runtime and adds a localized **Google Ultra Usage** dashboard to Management Center.
+Use your personal **Google AI Ultra** plan with [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) and local coding agents. Run Gemini 4 Neon, Carbon, or Hydrogen with a 1M-token context window. Check your remaining quota, reset date, and busiest hours in Management Center.
 
-## Architecture & Security Principles
+[Install with your agent](#1-shot-install-prompt) · [Install manually](#manual-quickstart) · [Using Google AI Pro?](#does-this-work-with-google-ai-pro)
 
-- **Zero extracted OAuth client credentials**: No Google OAuth `client_id` or `client_secret` constants exist anywhere in this repository's Go or JavaScript code. Every OAuth login, PKCE + DPoP ECDSA P-256 token refresh, monthly quota query, and model stream executes inside the user's installed `@earendil-works/pi-coding-agent` runtime on Node.js (`>= 22.19.0`), preserving Pi's native `undici` dispatcher, `User-Agent`, DPoP key binding, and attribution.
-- **1-click Official Pi Runtime Bootstrap**: If `@earendil-works/pi-coding-agent` is not installed yet on the host, the **Google Ultra** page offers a 1-click **Install Official Pi Runtime** button (plus optional `auto_bootstrap_pi: true`) that stages `@earendil-works/pi-coding-agent` from npm into an isolated `0700` directory, probes its `ModelRuntime` and `google-ai-ultra` catalog, and promotes it atomically with automatic rollback on probe failure.
-- **Private account vault & secret-free CPA projections**: Full Pi OAuth grants (including DPoP P-256 private keys and refresh tokens) live exclusively in the plugin's `0600` private vault (`vault_dir`) and optional native Pi `auth.json`. In Mode B, CLIProxyAPI receives only lightweight scheduling stubs (`account_id`, `grant_generation`, `label`, public RFC 7638 DPoP thumbprint) with zero private keys or refresh tokens.
-- **Two operating modes (`endpoint_bridge`)**:
-  - **Mode B — Official Pi Runtime Endpoint Bridge (`endpoint_bridge: true`, default)**: Exposes the Google AI Ultra catalog on CLIProxyAPI's standard `/v1/models`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` endpoints through a persistent warm Node.js sidecar worker using length-prefixed binary framing (`GUP1`), transactional `(account_id, grant_generation)` compare-and-swap refresh persistence, caller-isolated multi-turn `thought` signature replay, per-account pacing, and multi-account failover.
-  - **Mode A — Native Pi Control Plane (`endpoint_bridge: false`)**: Publishes zero models on `/v1/models`, exposes zero `google-ultra-cpa` credentials to CLIProxyAPI's credential pool, and rejects `executor.*` calls with HTTP 403 while providing multi-account browser sign-in, symlink- and `proper-lockfile`-safe native Pi `auth.json` + `signed-in.json` + `models-store.json` switching, optional `auto_rotate`, live monthly allowance bars, 7-day re-auth countdowns, and `.jsonl` session telemetry.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-en-dark.png">
+  <img src="docs/assets/dashboard-en-light.png" alt="Google AI Ultra dashboard with sample data: 26.2% remaining, requests by model over 24 hours, and three accounts.">
+</picture>
 
-> **Google AI Ultra Developer Pilot Notice**: Google AI Ultra developer model access operates under Google's pilot Unpaid Services terms (currently scheduled through `2027-01-09`). Choose Mode B when routing client applications through local CLIProxyAPI endpoints via the official Pi runtime, or Mode A on hosts where Pi agents call Google directly.
+**Got a 403 in Antigravity?** [Google's coding-agent pilot](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) gives eligible Ultra accounts a separate monthly Gemini 4 allowance. [Antigravity](https://antigravity.google/docs/faq/) uses different credentials and limits. A 403 there does not tell you whether you can still use the monthly allowance. Sign in through Pi on this machine to check.
 
-## Models & Thinking Levels (Mode B)
+## 1-shot install prompt
 
-| Model ID | Upstream Physical Model | Effective Thinking Levels (`minimal` / `low` / `medium` / `high` / `xhigh`) | Context / Max Output |
-| :--- | :--- | :--- | :--- |
-| `gemini-4-carbon` | `gemini-4-carbon` | `low`, `medium`, `high` (`minimal` → `low`, `xhigh` → `high`) | 1,048,576 / 65,536 |
-| `gemini-4-neon` | `gemini-4-neon` | `low`, `medium`, `high`, `xhigh` (`minimal` → `low`) | 1,048,576 / 65,536 |
-| `gemini-4-hydrogen` | `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` (`minimal` → `low`) | 1,048,576 / 65,536 |
-| `gemini-3.5-flash-lite` | `gemini-3.5-flash-lite` | `minimal`, `low`, `medium`, `high` (`xhigh` → `high`) | 1,048,576 / 65,536 |
-| `gemini-flash-lite-latest` | `gemini-3.5-flash-lite` (public alias) | `minimal`, `low`, `medium`, `high` (`xhigh` → `high`) | 1,048,576 / 65,536 |
+Paste this into Claude Code, Codex, T3 Code, OpenCode, Cursor, or Pi on the machine that runs CLIProxyAPI. The prompt installs the latest published release, not a development build.
 
-## Requirements
+```text
+Install google-ultra-cpa from
+https://github.com/jessebldr/google-ultra-cpa-plugin/releases/latest.
+Work only on my local CLIProxyAPI instance. Never print secrets, read my Pi
+credentials, or perform Google sign-in.
 
-- CLIProxyAPI `v8.1.0` or newer with `plugins.enabled: true`
-- Node.js `22.19.0` or newer (with `npm` available if using 1-click runtime bootstrap)
-
-## Installation
-
-### Download a release binary
-
-Download the archive for your platform (`linux_amd64`, `linux_arm64`, `darwin_arm64`, `darwin_amd64`, or `windows_amd64`) and place the shared library (`google-ultra-cpa.so`, `google-ultra-cpa.dylib`, or `google-ultra-cpa.dll`) inside CLIProxyAPI's `plugins` directory.
-
-### Build from source
-
-Requires Go `1.26+` and a C toolchain (`gcc`, `clang`, or MinGW-w64 on Windows) for `-buildmode=c-shared`:
-
-```bash
-# Linux
-CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o plugins/google-ultra-cpa.so ./cmd/google-ultra-plugin
-
-# macOS
-CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o plugins/google-ultra-cpa.dylib ./cmd/google-ultra-plugin
-
-# Windows (PowerShell)
-$env:CGO_ENABLED = "1"
-go build -trimpath -buildmode=c-shared -o plugins/google-ultra-cpa.dll ./cmd/google-ultra-plugin
+1. Find the running binary, systemd unit, or Docker Compose service and its
+   actual config.yaml and plugins directory. Check CLIProxyAPI v8.1+ with
+   plugin support, management access, service user, OS, CPU, and libc inside
+   the execution environment. Stop for ambiguity, missing management setup,
+   unrelated disabled plugins that would become active, or an unsupported build.
+2. Check node >=22.19.0 there. Check for Pi or npm. In a minimal Alpine or
+   scratch image, first verify the Linux library can load with its glibc
+   dependencies. Host Node does not count. Without Node, offer Direct Pi log
+   monitoring only: endpoint_bridge: false, sync_native_pi: false, read-only
+   mounted Pi sessions via pi_session_globs and a separate writable private
+   vault_dir. Sign-in, live quota, and proxy calls require Node and Pi.
+   Ask before changing the image or adding mounts.
+3. Resolve the latest release once. Download checksums.txt and
+   google-ultra-cpa_<version>_<os>_<arch>.zip from that release. Strip the
+   leading v. Use linux or darwin with amd64 or arm64, or windows with amd64
+   only. Match the exact filename in checksums.txt. Verify SHA-256 before
+   extraction. Stop on any mismatch. Stage only google-ultra-cpa.so (Linux),
+   .dylib (macOS), or .dll (Windows).
+4. Compare the installed library and settings. Skip unchanged files. Before
+   changes, back up config.yaml as config.yaml.bak-<timestamp>, the old library,
+   and any affected Compose file. Keep permissions. Merge plugins.enabled: true
+   and plugins.configs.google-ultra-cpa.enabled: true into YAML without replacing
+   other keys or comments. Preserve plugins.dir and existing mode. For a new
+   install, select Direct Pi with endpoint_bridge: false. Keep the vault outside
+   the CLIProxyAPI auth directory. Mount the plugins directory read-only in
+   Compose if missing. Validate YAML and any Compose changes without printing
+   secrets.
+5. Ask before interrupting the service. Stop only the identified instance
+   before replacing its library. Install into the configured plugins directory.
+   Recreate the Compose service if its mounts changed. Otherwise restart only
+   that instance if needed. Verify HTTP 200 and the Google AI Ultra page at
+   /v0/resource/plugins/google-ultra-cpa/usage on its actual local base URL.
+   On failure restore the prior files and service state. Print the exact
+   Management Center and dashboard URLs, installed version, mode, and backup
+   paths. Leave browser sign-in to me.
 ```
+
+## Manual quickstart
+
+Use CLIProxyAPI v8.1 or later with plugin support and a management key. Install Node.js 22.19.0 or later alongside CLIProxyAPI. Include npm if you want the dashboard to install Pi.
+
+1. Download `checksums.txt` from the [latest release](https://github.com/jessebldr/google-ultra-cpa-plugin/releases/latest).
+2. Download the matching `google-ultra-cpa_<version>_<os>_<arch>.zip` from the same release.
+3. Compare the ZIP's SHA-256 digest with its exact entry in `checksums.txt`.
+4. Stop if the digests differ.
+5. Back up `config.yaml` and any existing plugin library.
+6. Stop CLIProxyAPI.
+7. Extract the library into the configured plugin directory.
+8. Merge these keys into `config.yaml` without replacing other plugin settings.
+
+   ```yaml
+   plugins:
+     enabled: true
+     dir: plugins
+     configs:
+       google-ultra-cpa:
+         enabled: true
+         endpoint_bridge: false
+   ```
+
+9. Start CLIProxyAPI.
+10. Open **Google Ultra** in Management Center at `/management.html`.
+11. Select **Install Official Pi Runtime** if the button appears.
+12. Select **Add Account**.
+13. Select **Create sign-in link**.
+14. Select **Open Google sign-in**.
+15. Sign in with the personal Google account that owns the Ultra subscription.
+16. Paste the full redirect URL into the dashboard if your remote browser cannot reach `localhost`.
+17. Select **Finish sign-in** after a manual redirect.
+
+The dashboard is at `/v0/resource/plugins/google-ultra-cpa/usage`. **Monthly Quota** shows the named account. **Activity** counts requests across accounts, including local Pi sessions and proxy calls. **Cache Hit** divides cached input tokens by all input tokens. A dash means no measurement, not zero.
+
+For the same counts as JSON, use the authenticated `GET /v0/management/plugins/google-ultra-cpa/usage/view?format=json` endpoint. The `series` field contains twelve two-hour intervals for `24h` and seven 24-hour intervals for `7d`. Both windows end at the time of the request.
+
+## Does this work with Google AI Pro?
+
+No. Google checks your plan at sign-in. The [pilot for Pi, OpenCode, OpenClaw, Hermes Agent, and other eligible apps](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) requires a personal Ultra subscription. Shared family members do not qualify.
+
+For Google AI Pro (about $20/month in the US), use the Antigravity provider in [T3 Code](https://t3.codes) or configure [the official `agy acp` server](https://antigravity.google/docs/cli/acp/) in Zed or JetBrains. [Paid Pro plans](https://antigravity.google/docs/plans/) include Gemini 4 Neon and Carbon. Avoid proxies that extract Antigravity OAuth tokens. Google can suspend Antigravity access.
+
+## How Pi connects
+
+```mermaid
+flowchart LR
+    D[Direct Pi] --> P[Pi CLI]
+    P --> G[Google AI Ultra]
+    A[Local agent] --> B[CLIProxyAPI /v1]
+    B --> R[Pi runtime on Node.js]
+    R --> G
+    P -. Session logs .-> U[Usage dashboard]
+    B -. Request counts .-> U
+    G -. Monthly quota .-> U
+```
+
+**Direct Pi** keeps all model calls in the native Pi CLI. **Local /v1 Proxy** sends requests through the unmodified official [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) runtime. The plugin's Node.js worker uses Pi for sign-in, token refresh, and model streams. It reads quota with Pi's authorization header. The plugin embeds no extracted Google OAuth client ID or secret and does not imitate Pi's TLS fingerprint in Go.
+
+Pi uses PKCE and binds the session to an ECDSA P-256 key with [DPoP (RFC 9449)](https://www.rfc-editor.org/rfc/rfc9449). Sign in again every seven days. **Never copy `auth.json` between machines.** Use **Import auth.json** only for credentials that Pi created on this machine.
+
+This MIT plugin is independent of Google and Pi. Google lists Pi, not this plugin or its proxy, as an eligible app. [Google warns that unofficial plugins and proxies can lose access](https://aistudio.google.com/docs/google-ai-plan-in-other-apps).
+
+## Models
+
+The proxy supports `/v1/models`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`. Each model accepts a context of 1,048,576 tokens and up to 65,536 output tokens.
+
+| Model ID | Thinking levels |
+| --- | --- |
+| `gemini-4-carbon` | `low`, `medium`, `high` |
+| `gemini-4-neon` | `low`, `medium`, `high`, `xhigh` |
+| `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` |
+| `gemini-3.5-flash-lite` | `minimal`, `low`, `medium`, `high` |
+| `gemini-flash-lite-latest` | Alias for `gemini-3.5-flash-lite` |
 
 ## Configuration
 
-Enable the plugin in CLIProxyAPI's `config.yaml`:
+Set these keys under `plugins.configs.google-ultra-cpa`. The quickstart selects Direct Pi. Without `endpoint_bridge`, a fresh installation defaults to the local proxy.
 
-```yaml
-plugins:
-  enabled: true
-  dir: "plugins"
-  configs:
-    google-ultra-cpa:
-      enabled: true
-      # true (default): Mode B Official Pi Runtime Endpoint Bridge (/v1/models, /v1/chat/completions, /v1/responses, /v1/messages)
-      # false: Mode A Native Pi Control Plane only (0 CPA models, 0 CPA pool records, HTTP 403 on proxy execution)
-      endpoint_bridge: true
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `enabled` | `false` | Load the plugin when `plugins.enabled` is also `true`. |
+| `endpoint_bridge` | `true` | Publish Ultra models on `/v1`. Set `false` for Direct Pi. |
+| `sync_native_pi` | `true` for Direct Pi, `false` for the proxy | Write the selected account to Pi's local credential files. |
+| `auto_rotate` | `false` | Switch to a standby Pi account on expiry, cooldown, or exhausted quota. Requires native sync. |
+| `pi_session_globs` | Local Pi session directories | Read matching `.jsonl` files for activity. Proxy counts cover the current process only. |
+| `vault_dir` | `~/.local/share/google-ultra-cpa/vault` | Store private grants and managed Pi files outside the CLIProxyAPI auth directory. |
+| `pi_auth_path` | Detected Pi `auth.json` | Select the file for native account changes. |
+| `pi_signed_in_path`, `pi_models_store_path` | Beside `auth.json` | Override Pi's `signed-in.json` and `models-store.json` paths. |
+| `auto_bootstrap_pi` | `false` | Install Pi from npm at startup if missing. |
+| `pi_npm_version` | `1.10.0` | Pin the managed Pi version. |
+| `pi_package_dir`, `pi_binary` | Auto-detected | Locate an existing Pi package or CLI. |
+| `node_binary`, `npm_binary` | Auto-detected | Override the Node.js and npm paths. |
+| `min_token_interval`, `max_token_interval` | `0s` | Set the delay range between proxy requests per account. |
+| `proxy_url` | Host proxy | Set the outbound proxy for the Pi worker. |
+| `pilot_end_date` | `2027-01-09` | Set the date in the plugin status response. This does not extend access. |
 
-      # Optional: automatically install @earendil-works/pi-coding-agent on startup if missing
-      auto_bootstrap_pi: false
-      pi_npm_version: "1.10.0"
+## Build from source
 
-      # Optional: synchronize the active account with local Pi CLI auth.json / signed-in.json / models-store.json
-      sync_native_pi: false
-      # pi_auth_path: "~/.pi/agent/auth.json"
-      auto_rotate: false
+Use Go 1.26 or later and a C compiler. This example builds the Linux library. Use `.dylib` on macOS or `.dll` with MinGW-w64 on Windows.
 
-      # Optional: per-account pacing in Mode B
-      min_token_interval: "0s"
-      max_token_interval: "0s"
-```
-
-### Configuration Fields
-
-| Key | Default | Description |
-| :--- | :--- | :--- |
-| `enabled` | `false` | Required by CLIProxyAPI `v8.1+` to load `google-ultra-cpa`. |
-| `endpoint_bridge` | `true` | Selects Mode B (`true`) or Mode A (`false`). Can also be toggled live in the **Google Ultra Usage** dashboard. |
-| `auto_bootstrap_pi` | `false` | Automatically installs `@earendil-works/pi-coding-agent` into `<vault_dir>/pi-runtime` when missing. |
-| `pi_npm_version` | `"1.10.0"` | Exact npm version spec used by 1-click or automatic bootstrap. |
-| `pi_package_dir` | auto-detected | Explicit path to an existing `@earendil-works/pi-coding-agent` package directory. |
-| `pi_binary` | auto-detected | Explicit path to an existing `pi` CLI shim or JS entrypoint. |
-| `node_binary` | auto-detected | Explicit path to a `node` (`>= 22.19.0`) binary. |
-| `npm_binary` | auto-detected | Explicit path to an `npm` binary for 1-click bootstrap. |
-| `vault_dir` | `~/.local/share/google-ultra-cpa/vault` | Private `0700` vault directory storing account credentials, `.google-ultra-vault` ownership marker, and managed Pi runtime files. |
-| `sync_native_pi` | `true` in Mode A, `false` in Mode B | Projects the active account into local Pi `auth.json`, `signed-in.json`, and `models-store.json`. |
-| `pi_auth_path` | auto-detected (`~/.room-seats/pi-accounts/auth.json` or `~/.pi/agent/auth.json`) | Target Pi `auth.json` path (preserves symlinks and uses `proper-lockfile` `.lock` directories). |
-| `pi_session_globs` | auto-detected | Glob patterns for local Pi `.jsonl` session logs indexed into the 5-window telemetry table. |
-| `auto_rotate` | `false` | Automatically switches native Pi `auth.json` to the healthiest standby account on 0% quota, `429` cooldown, or 7-day sign-in expiry. |
-| `min_token_interval` | `"0s"` | Minimum per-account delay between Mode B requests. |
-| `max_token_interval` | `"0s"` | Maximum jittered per-account delay between Mode B requests. |
-| `proxy_url` | inherits host `proxy-url` | Outbound HTTP/HTTPS/SOCKS5 proxy URL configured on the Pi runtime sidecar's `undici` dispatcher. |
-| `pilot_end_date` | `"2027-01-09"` | Pilot end date (`YYYY-MM-DD`) displayed in the Usage header countdown. |
-
-## Usage Dashboard & Sign-In
-
-Open CLIProxyAPI Management Center and select **Google Ultra** from the sidebar (`/v0/resource/plugins/google-ultra-cpa/usage`):
-
-1. **Runtime verification or 1-click install**: If Pi is not installed yet, click **Install Official Pi Runtime**.
-2. **Add accounts**: Click **+ Add Account** → **Generate Google AI Ultra Sign-In Link** to authenticate through Pi's official OAuth flow. On desktop browsers, loopback callback completes automatically; on remote SSH/Docker servers where `127.0.0.1` is on the server, paste the browser's `http://127.0.0.1:...` redirect URL into step 2. You can also import an existing Pi `auth.json` under the **Import Pi auth.json** tab.
-3. **Monitor monthly allowance & telemetry**: Inspect per-account `remainingPercentage` bars, `resetTime`, per-model share (`modelUsages`) from `GET https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota`, 7-day re-auth countdowns, and rolling `1m` / `5h` / `24h` / `7d` / `Current month` token and `429` metrics across English (`en`), Vietnamese (`vi`), and Simplified Chinese (`zh-CN`) in warm paper, white, and dark themes.
-
-## Verification
-
-```bash
+```sh
 go vet ./...
 go test -race -count=1 ./...
+CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o google-ultra-cpa.so ./cmd/google-ultra-plugin
 ```
 
-## License
-
-MIT
+[MIT license](LICENSE)

@@ -317,8 +317,24 @@ plugins:
 		t.Fatal(err)
 	}
 	viResp := decodeOK[pluginapi.ManagementResponse](t, rawVi)
-	if !strings.Contains(string(viResp.Body), "Google Ultra Usage") || !strings.Contains(string(viResp.Body), "Alpha Seat") {
+	if !strings.Contains(string(viResp.Body), "Hạn mức tháng") || !strings.Contains(string(viResp.Body), "Alpha Seat") {
 		t.Fatalf("unexpected Vietnamese usage view: %s", string(viResp.Body))
+	}
+
+	rawStats, err := callHandler(pluginabi.MethodManagementHandle, mustJSON(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   managementBasePath + usageViewRoutePath,
+		Query:  url.Values{"format": {"json"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := decodeOK[pluginapi.ManagementResponse](t, rawStats)
+	var data struct {
+		Series map[string][]json.RawMessage `json:"series"`
+	}
+	if err := json.Unmarshal(stats.Body, &data); err != nil || len(data.Series["24h"]) != 12 || len(data.Series["7d"]) != 7 || strings.Contains(string(stats.Body), "Alpha Seat") {
+		t.Fatalf("unexpected activity response: %s", stats.Body)
 	}
 
 	// 3. Switch Mode B -> Mode A via UI action: activeCPAAuths MUST drop to 0 while vault preserves account identity!

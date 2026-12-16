@@ -1,0 +1,43 @@
+<main>
+  <p id="done" role="status" hidden data-msg="done"></p>
+  <form id="gate" class="card" hidden>
+    <label for="key" data-msg="key"></label>
+    <input type="password" id="key" required autocomplete="off" aria-describedby="key-error">
+    <p id="key-error" role="alert" hidden data-msg="keyRejected"></p>
+    <button class="primary" data-msg="continue"></button>
+  </form>
+  <div id="view"><p class="empty" role="status" data-msg="loading"></p></div>
+  <div id="retry" hidden><p role="alert" data-msg="loadFailed"></p><button data-act="refresh" data-msg="refresh"></button></div>
+</main>
+<dialog aria-labelledby="title">
+  <h2 id="title"></h2>
+  <div class="fields">
+    <label><span data-msg="label"></span><input id="label" maxlength="120"></label>
+    <label><span data-msg="note"></span><input id="note"></label>
+  </div>
+  <label id="use-pi"><input type="checkbox" id="activate"><span data-msg="activate"></span></label>
+  <section id="login">
+    <button class="primary" data-act="start" data-msg="link"></button>
+    <div id="oauth" hidden>
+      <div class="tools">
+        <a id="open" target="_blank" rel="noopener noreferrer" class="primary" data-msg="open"></a>
+        <button data-act="copy" data-msg="copy"></button>
+      </div>
+      <label for="callback" data-msg="callback"></label>
+      <input id="callback" type="url" placeholder="http://127.0.0.1:…" autocomplete="off" aria-describedby="error">
+      <button data-act="finish" data-msg="finish"></button>
+    </div>
+  </section>
+  <section id="import">
+    <label for="credential" data-msg="paste"></label>
+    <textarea id="credential" rows="5" autocomplete="off" spellcheck="false" aria-describedby="error"></textarea>
+    <button data-act="submit" class="primary" data-msg="import"></button>
+  </section>
+  <div id="edit" class="tools">
+    <button data-act="disable"></button>
+    <button class="primary" data-act="save" data-msg="save"></button>
+  </div>
+  <p id="error" role="alert" hidden></p>
+  <button data-act="cancel" data-msg="cancel"></button>
+</dialog>
+<p id="notice" role="status" hidden></p>

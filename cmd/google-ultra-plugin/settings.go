@@ -356,17 +356,17 @@ func pluginConfigFields() []pluginapi.ConfigField {
 		{
 			Name:        "endpoint_bridge",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
-			Description: "Enable Mode B (/v1/models, /v1/chat/completions, /v1/responses, /v1/messages via the official Pi runtime sidecar). Set false for Mode A (Native Pi Control Plane only).",
+			Description: "Enable Local /v1 Proxy. Set false for Direct Pi.",
 		},
 		{
 			Name:        "auto_bootstrap_pi",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
-			Description: "Automatically bootstrap @earendil-works/pi-coding-agent from npm into an isolated 0700 directory when Pi is not installed.",
+			Description: "Install the official Pi runtime from npm at startup if missing.",
 		},
 		{
 			Name:        "pi_npm_version",
 			Type:        pluginapi.ConfigFieldTypeString,
-			Description: "Exact npm version of @earendil-works/pi-coding-agent installed by 1-click bootstrap (default: 1.10.0).",
+			Description: "Pi version to install from npm (default: 1.10.0).",
 		},
 		{
 			Name:        "pi_package_dir",
@@ -391,12 +391,12 @@ func pluginConfigFields() []pluginapi.ConfigField {
 		{
 			Name:        "min_token_interval",
 			Type:        pluginapi.ConfigFieldTypeString,
-			Description: "Minimum per-account spacing between Mode B requests (for example 250ms).",
+			Description: "Minimum delay between proxy requests per account (for example 250ms).",
 		},
 		{
 			Name:        "max_token_interval",
 			Type:        pluginapi.ConfigFieldTypeString,
-			Description: "Maximum jittered per-account spacing between Mode B requests (for example 750ms).",
+			Description: "Maximum delay between proxy requests per account (for example 750ms).",
 		},
 		{
 			Name:        "proxy_url",
