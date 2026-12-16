@@ -1,0 +1,20 @@
+# Compiled binaries and shared libraries
+*.so
+*.dylib
+*.dll
+*.h
+*.exe
+*.test
+*.out
+*.sha256
+*.tar.gz
+*.zip
+
+# Build output directories
+/package/
+/dist/
+/build/
+
+# Temporary and local scratch files
+/tmp/
+.DS_Store
