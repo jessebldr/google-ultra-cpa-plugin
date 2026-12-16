@@ -128,4 +128,29 @@ func TestIndexerWindowsAttributionErrorsAndLargeLineSafety(t *testing.T) {
 		t.Fatalf("expected incremental tail to pick up 6th turn (5200 tokens), got turns=%d tokens=%d",
 			repAppended.TotalTurns, repAppended.Fleet.CurrentMonth.TotalTokens)
 	}
+
+	// Rewrite the tail (replacing the 429 line with a larger clean turn while keeping the >150KB prefix identical):
+	// tailHash must detect the edit and drop the deleted 429!
+	rewrittenLines := append([]string{}, lines[:len(lines)-1]...)
+	rewrittenLines = append(rewrittenLines,
+		fmt.Sprintf(`{"type":"message","timestamp":%q,"message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-carbon","stopReason":"stop","timestamp":%d,"usage":{"input":500,"output":250,"totalTokens":750}}}`,
+			t10Sec.Format(time.RFC3339), t10Sec.UnixMilli()),
+		partial,
+	)
+	if err := os.WriteFile(logFile, []byte(strings.Join(rewrittenLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repRewritten := idx.Collect([]string{glob}, activations, accounts, nil, now)
+	if repRewritten.Fleet.Errors.Allowance429Count != 0 {
+		t.Fatalf("expected tail rewrite to invalidate stale 429 count, got %d", repRewritten.Fleet.Errors.Allowance429Count)
+	}
+
+	// Verify local paths and non-Google internal URLs are redacted in error summaries.
+	sanitized := sanitizeErrorMessage("401 failed reading /home/alice/.pi/agent/auth.json via http://internal-box.local:8317/proxy; see https://ai.dev/connect")
+	if strings.Contains(sanitized, "/home/alice") || strings.Contains(sanitized, "internal-box.local") {
+		t.Fatalf("expected path and internal host redacted, got %q", sanitized)
+	}
+	if !strings.Contains(sanitized, "https://ai.dev/connect") {
+		t.Fatalf("expected public Google guide link preserved, got %q", sanitized)
+	}
 }

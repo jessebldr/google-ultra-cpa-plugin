@@ -236,3 +236,146 @@ func TestEvaluateAutoRotatePicksHighestRemainingQuota(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleQuotaRefreshSameExpiryNonceLockContentionBOMAndRecoveredAllowance(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	authPath := filepath.Join(root, "auth.json")
+	signedInPath := filepath.Join(root, "signed-in.json")
+
+	// Seed signed-in.json with a UTF-8 BOM and another provider key.
+	bomSignedIn := append([]byte("\xef\xbb\xbf"), []byte(`{"openai-codex":1700000000}`)...)
+	if err := os.WriteFile(signedInPath, bomSignedIn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	auto := true
+	store := NewStore(ResolveConfig(Options{
+		ActiveAuthPath: authPath,
+		ProfilesDir:    filepath.Join(root, "profiles"),
+		SignedInPath:   signedInPath,
+		AutoRotate:     &auto,
+		HomeDir:        root,
+	}))
+
+	oldCred := fixtureCredential("grant-v1", now.Add(10*time.Minute).UnixMilli(), "nonce-1")
+	accA, err := store.SaveLogin(SaveLoginInput{
+		Label:      "Alpha",
+		Activate:   true,
+		Credential: oldCred,
+	}, now.Add(-5*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify UTF-8 BOM signed-in.json preserved openai-codex instead of dropping it.
+	rawSignedAfter, err := os.ReadFile(signedInPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signedMap map[string]int64
+	if err := json.Unmarshal(rawSignedAfter, &signedMap); err != nil {
+		t.Fatalf("unmarshal signed-in.json: %v", err)
+	}
+	if signedMap["openai-codex"] != 1700000000 {
+		t.Fatalf("expected UTF-8 BOM signed-in.json to preserve openai-codex, got %+v", signedMap)
+	}
+
+	// 1. Stale refresh arriving after a fresh re-authentication must not overwrite the new grant.
+	origThumb := accA.DpopThumbprint
+	freshCred := fixtureCredential("grant-v2", now.Add(time.Hour).UnixMilli(), "nonce-v2")
+	reauthedA, err := store.SaveLogin(SaveLoginInput{
+		TargetAccountID: accA.ID,
+		Label:           "Alpha",
+		Activate:        true,
+		Credential:      freshCred,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRefreshed := oldCred
+	staleRefreshed.Access = "stale-refreshed-access"
+	staleRefreshed.Expires = now.Add(2 * time.Hour).UnixMilli()
+	if err := store.UpdateRefreshedCredential(accA.ID, origThumb, staleRefreshed, now.Add(time.Second)); err != nil {
+		t.Fatalf("UpdateRefreshedCredential stale: %v", err)
+	}
+	gotProf, _, err := store.GetProfile(accA.ID, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotProf.DpopThumbprint != reauthedA.DpopThumbprint || gotProf.Credential.Access != freshCred.Access {
+		t.Fatalf("stale refresh overwrote new sign-in: got thumb=%s access=%s", gotProf.DpopThumbprint, gotProf.Credential.Access)
+	}
+
+	// 2. Same-millisecond dpopNonce update written by Pi right before Activate(B) must be harvested.
+	accB, err := store.SaveLogin(SaveLoginInput{
+		Label:      "Bravo",
+		Activate:   false,
+		Credential: fixtureCredential("bravo-v1", now.Add(time.Hour).UnixMilli(), "nonce-b1"),
+	}, now.Add(-3*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameExpUpdatedNonce := freshCred
+	sameExpUpdatedNonce.DpopNonce = "nonce-v2-just-updated"
+	if err := writeAuthFileCredential(authPath, sameExpUpdatedNonce); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Activate(accB.ID, "manual", now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Verify Bravo kept its own 3-day-old SignedInAt rather than inheriting Alpha's newer timestamp.
+	snapAfterB, err := store.Snapshot(now.Add(6 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range snapAfterB.Accounts {
+		if s.ID == accB.ID && s.SignedInAt.Unix() != now.Add(-3*24*time.Hour).Unix() {
+			t.Fatalf("Bravo SignedInAt drifted to %d", s.SignedInAt.Unix())
+		}
+	}
+	if _, err := store.Activate(accA.ID, "manual", now.Add(10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	liveAfterBack, ok, err := readAuthFileCredential(authPath)
+	if err != nil || !ok || liveAfterBack.DpopNonce != "nonce-v2-just-updated" {
+		t.Fatalf("expected same-expiry dpopNonce preserved across A->B->A, got %q", liveAfterBack.DpopNonce)
+	}
+
+	// 3. Historical allowance 429 with past reset and live 85% upstream quota must NOT rotate.
+	rotatedTo, reason, err := store.EvaluateAutoRotate(map[string]AccountRotationSignal{
+		accA.ID: {
+			HasUpstreamQuota:    true,
+			RemainingPercentage: 85,
+			ObservedAllowanceAt: now.Add(-2 * time.Hour),
+			AllowanceResetAt:    now.Add(-30 * time.Minute),
+		},
+		accB.ID: {
+			HasUpstreamQuota:    true,
+			RemainingPercentage: 95,
+		},
+	}, now.Add(15*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotatedTo != "" || reason != "" {
+		t.Fatalf("expected recovered account not to rotate, got rotatedTo=%q reason=%q", rotatedTo, reason)
+	}
+
+	// 4. Fresh lock contention must NOT record a false sign-out.
+	lockDir := authPath + ".lock"
+	if err := os.Mkdir(lockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origTimeout := defaultLockTimeout
+	setLockTimeoutForTest(40 * time.Millisecond)
+	snapLocked, err := store.Snapshot(now.Add(20 * time.Second))
+	setLockTimeoutForTest(origTimeout)
+	_ = os.Remove(lockDir)
+	if err != nil {
+		t.Fatalf("Snapshot under lock contention: %v", err)
+	}
+	if snapLocked.ActiveAccountID != accA.ID {
+		t.Fatalf("lock contention caused false sign-out: ActiveAccountID=%q, want %q", snapLocked.ActiveAccountID, accA.ID)
+	}
+}

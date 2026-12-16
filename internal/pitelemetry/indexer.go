@@ -29,6 +29,8 @@ var (
 	authInvalidRegex   = regexp.MustCompile(`(?i)\b401\b|no longer valid|run /login to sign in again|invalid_grant|unauthorized_client|insufficient authentication scopes`)
 	redactEmailPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	redactTokenPattern = regexp.MustCompile(`(?i)\b(ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|Bearer\s+[^\s"',}]+)`)
+	redactPathPattern  = regexp.MustCompile(`(?:(?:/home|/Users|/root|/tmp|/var/folders|/private/tmp|/private/var)/[^\s"':;,)]+|[A-Za-z]:\\[^\s"':;,)]+)`)
+	redactURLPattern   = regexp.MustCompile(`(?i)\bhttps?://([^\s/"':;,)]+)([^\s"':;,)]*)`)
 )
 
 const (
@@ -124,6 +126,8 @@ type cachedFile struct {
 	mtimeNano int64
 	headLen   int
 	headHash  [32]byte
+	tailLen   int
+	tailHash  [32]byte
 	events    []turnEvent
 }
 
@@ -291,9 +295,17 @@ func scanSessionWork(w scanWork) cachedFile {
 
 	if w.hasPrev && w.size >= w.prev.offset && w.prev.offset > 0 && w.prev.headLen > 0 && headN >= w.prev.headLen {
 		prevPrefixSum := sha256.Sum256(headBuf[:w.prev.headLen])
-		if prevPrefixSum == w.prev.headHash {
+		tailMatch := false
+		if prevPrefixSum == w.prev.headHash && w.prev.tailLen > 0 && w.prev.offset >= int64(w.prev.tailLen) {
+			tailCheck := make([]byte, w.prev.tailLen)
+			if n, tailErr := f.ReadAt(tailCheck, w.prev.offset-int64(w.prev.tailLen)); (tailErr == nil || errors.Is(tailErr, io.EOF)) && n == w.prev.tailLen {
+				tailMatch = sha256.Sum256(tailCheck) == w.prev.tailHash
+			}
+		}
+		if tailMatch {
 			if _, seekErr := f.Seek(w.prev.offset, io.SeekStart); seekErr == nil {
 				added, newOffset := parseReaderFromOffset(f, w.prev.offset)
+				tailLen, tailSum := sampleTailAtOffset(f, newOffset)
 				combined := make([]turnEvent, 0, len(w.prev.events)+len(added))
 				combined = append(combined, w.prev.events...)
 				combined = append(combined, added...)
@@ -303,6 +315,8 @@ func scanSessionWork(w scanWork) cachedFile {
 					mtimeNano: w.mtimeNano,
 					headLen:   headN,
 					headHash:  headSum,
+					tailLen:   tailLen,
+					tailHash:  tailSum,
 					events:    combined,
 				}
 			}
@@ -313,14 +327,30 @@ func scanSessionWork(w scanWork) cachedFile {
 		return cachedFile{size: w.size, mtimeNano: w.mtimeNano}
 	}
 	events, endOffset := parseReaderFromOffset(f, 0)
+	tailLen, tailSum := sampleTailAtOffset(f, endOffset)
 	return cachedFile{
 		offset:    endOffset,
 		size:      w.size,
 		mtimeNano: w.mtimeNano,
 		headLen:   headN,
 		headHash:  headSum,
+		tailLen:   tailLen,
+		tailHash:  tailSum,
 		events:    events,
 	}
+}
+
+func sampleTailAtOffset(f *os.File, endOffset int64) (int, [32]byte) {
+	if endOffset <= 0 {
+		return 0, [32]byte{}
+	}
+	sampleLen := int(min(int64(headerSampleBytes), endOffset))
+	buf := make([]byte, sampleLen)
+	n, err := f.ReadAt(buf, endOffset-int64(sampleLen))
+	if (err != nil && !errors.Is(err, io.EOF)) || n <= 0 {
+		return 0, [32]byte{}
+	}
+	return n, sha256.Sum256(buf[:n])
 }
 
 func parseReaderFromOffset(r io.Reader, startOffset int64) ([]turnEvent, int64) {
@@ -659,6 +689,14 @@ func sanitizeErrorMessage(raw string) string {
 	clean := strings.Join(strings.Fields(raw), " ")
 	clean = redactTokenPattern.ReplaceAllString(clean, "[REDACTED_TOKEN]")
 	clean = redactEmailPattern.ReplaceAllString(clean, "[REDACTED_EMAIL]")
+	clean = redactURLPattern.ReplaceAllStringFunc(clean, func(full string) string {
+		lower := strings.ToLower(full)
+		if strings.HasPrefix(lower, "https://ai.dev") || strings.HasPrefix(lower, "https://ai.google.dev") {
+			return full
+		}
+		return "[REDACTED_URL]"
+	})
+	clean = redactPathPattern.ReplaceAllString(clean, "[REDACTED_PATH]")
 	if len(clean) > 220 {
 		clean = clean[:220] + "…"
 	}

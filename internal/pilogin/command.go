@@ -36,15 +36,31 @@ type ptyProcess interface {
 type PTYStarter func(binary string, args []string, env []string) (ptyProcess, error)
 
 func resolveCommand(binary string, args []string) (string, []string) {
-	lower := strings.ToLower(strings.TrimSpace(binary))
-	if runtime.GOOS == "windows" && (strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".cjs")) {
-		nodeExe := "node"
-		if found, err := exec.LookPath("node"); err == nil && found != "" {
-			nodeExe = found
+	return resolveCommandForOS(runtime.GOOS, binary, args)
+}
+
+func resolveCommandForOS(goos, binary string, args []string) (string, []string) {
+	trimmed := strings.TrimSpace(binary)
+	lower := strings.ToLower(trimmed)
+	if goos == "windows" {
+		switch {
+		case strings.HasSuffix(lower, ".js"), strings.HasSuffix(lower, ".mjs"), strings.HasSuffix(lower, ".cjs"):
+			nodeExe := "node"
+			if goos == runtime.GOOS {
+				if found, err := exec.LookPath("node"); err == nil && found != "" {
+					nodeExe = found
+				}
+			}
+			return nodeExe, append([]string{trimmed}, args...)
+		case strings.HasSuffix(lower, ".cmd"), strings.HasSuffix(lower, ".bat"):
+			comspec := strings.TrimSpace(os.Getenv("COMSPEC"))
+			if comspec == "" {
+				comspec = "cmd.exe"
+			}
+			return comspec, append([]string{"/c", trimmed}, args...)
 		}
-		return nodeExe, append([]string{binary}, args...)
 	}
-	return binary, args
+	return trimmed, args
 }
 
 func buildAgentEnv(agentDir, proxyURL string) []string {

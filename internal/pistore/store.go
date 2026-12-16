@@ -282,7 +282,9 @@ func (s *Store) SaveLogin(input SaveLoginInput, now time.Time) (ProfileSummary, 
 }
 
 // UpdateRefreshedCredential persists an updated access token, expiry, and DPoP nonce produced by Pi CLI.
-func (s *Store) UpdateRefreshedCredential(id string, cred OAuthCredential, now time.Time) error {
+// If expectedFingerprint no longer matches the stored profile (because a fresh sign-in replaced the grant
+// while the refresh ran), the stale refresh result is ignored.
+func (s *Store) UpdateRefreshedCredential(id, expectedFingerprint string, cred OAuthCredential, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now = now.UTC()
@@ -306,6 +308,17 @@ func (s *Store) UpdateRefreshedCredential(id string, cred OAuthCredential, now t
 	}
 
 	p := profiles[idx]
+	expectedFingerprint = strings.TrimSpace(expectedFingerprint)
+	if expectedFingerprint != "" && p.DpopThumbprint != "" && p.DpopThumbprint != expectedFingerprint {
+		return nil
+	}
+	if cred.Fingerprint() != "" && p.DpopThumbprint != "" && cred.Fingerprint() != p.DpopThumbprint {
+		return nil
+	}
+	if !credentialIsFresher(cred, p.Credential) {
+		return nil
+	}
+
 	p.Credential = cred
 	p.DpopThumbprint = cred.Fingerprint()
 	p.UpdatedAt = now.Unix()
@@ -324,8 +337,10 @@ func (s *Store) UpdateRefreshedCredential(id string, cred OAuthCredential, now t
 	if ledger.ActiveAccountID == p.ID && s.cfg.ActiveAuthPath != "" {
 		return WithFileLock(s.cfg.ActiveAuthPath, defaultLockTimeout, func(resolved string) error {
 			current, ok, readErr := readAuthFileCredential(resolved)
-			if readErr == nil && ok && current.Fingerprint() == p.DpopThumbprint && current.Expires > p.Credential.Expires {
-				return nil
+			if readErr == nil && ok {
+				if current.Fingerprint() != p.DpopThumbprint || !credentialIsFresher(p.Credential, current) {
+					return nil
+				}
 			}
 			return writeAuthFileCredential(resolved, p.Credential)
 		})
@@ -528,7 +543,9 @@ func (s *Store) EvaluateAutoRotate(signals map[string]AccountRotationSignal, now
 		} else {
 			cooldownUntil = now.Add(s.cfg.AllowanceCooldown).Unix()
 		}
-	case !sig.ObservedAllowanceAt.IsZero() && sig.ObservedAllowanceAt.UnixMilli() >= activeSinceMs:
+	case !sig.HasUpstreamQuota && !sig.ObservedAllowanceAt.IsZero() && sig.ObservedAllowanceAt.UnixMilli() >= activeSinceMs &&
+		((!sig.AllowanceResetAt.IsZero() && sig.AllowanceResetAt.After(now)) ||
+			(sig.AllowanceResetAt.IsZero() && now.Sub(sig.ObservedAllowanceAt) <= s.cfg.AllowanceCooldown)):
 		triggerReason = "monthly_allowance_429"
 		if !sig.AllowanceResetAt.IsZero() && sig.AllowanceResetAt.After(now) {
 			cooldownUntil = sig.AllowanceResetAt.Unix()
@@ -655,19 +672,34 @@ func (s *Store) reconcileLocked(now time.Time) ([]Profile, Ledger, string, error
 
 	var liveCred OAuthCredential
 	var hasLive bool
-	if info, statErr := os.Stat(resolvedAuth); statErr == nil && !info.IsDir() {
-		_ = WithFileLock(s.cfg.ActiveAuthPath, defaultLockTimeout, func(resolved string) error {
+	confirmedAbsent := false
+	if info, statErr := os.Stat(resolvedAuth); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			confirmedAbsent = true
+		}
+	} else if !info.IsDir() {
+		var innerReadErr error
+		lockErr := WithFileLock(s.cfg.ActiveAuthPath, defaultLockTimeout, func(resolved string) error {
 			c, ok, readErr := readAuthFileCredential(resolved)
-			if readErr == nil && ok {
-				liveCred = c
-				hasLive = true
+			innerReadErr = readErr
+			if readErr == nil {
+				if ok {
+					liveCred = c
+					hasLive = true
+				} else {
+					confirmedAbsent = true
+				}
 			}
 			return nil
 		})
+		if lockErr != nil || innerReadErr != nil {
+			// Lock contention or transient read failure must not record a false sign-out.
+			return profiles, ledger, resolvedAuth, nil
+		}
 	}
 
 	if !hasLive {
-		if ledger.ActiveAccountID != "" {
+		if confirmedAbsent && ledger.ActiveAccountID != "" {
 			closeOpenActivation(&ledger, now.UnixMilli())
 			ledger.ActiveAccountID = ""
 			_ = s.writeLedgerLocked(ledger)
@@ -688,21 +720,19 @@ func (s *Store) reconcileLocked(now time.Time) ([]Profile, Ledger, string, error
 	if matchIdx >= 0 {
 		// Harvest fresher access token / expiry / DPoP nonce written directly by running Pi seats.
 		p := profiles[matchIdx]
-		if liveCred.Expires > p.Credential.Expires ||
-			(liveCred.DpopNonce != "" && liveCred.DpopNonce != p.Credential.DpopNonce) ||
-			liveCred.Access != p.Credential.Access {
-			if liveCred.Expires >= p.Credential.Expires {
-				p.Credential = liveCred
+		if credentialIsFresher(liveCred, p.Credential) {
+			p.Credential = liveCred
+			p.UpdatedAt = now.Unix()
+			profiles[matchIdx] = p
+			_ = s.writeProfileFileLocked(p)
+		}
+		if p.SignedInAt <= 0 {
+			if signedIn := readSignedInTimestamp(s.cfg.SignedInPath); signedIn > 0 {
+				p.SignedInAt = signedIn
 				p.UpdatedAt = now.Unix()
 				profiles[matchIdx] = p
 				_ = s.writeProfileFileLocked(p)
 			}
-		}
-		if signedIn := readSignedInTimestamp(s.cfg.SignedInPath); signedIn > p.SignedInAt {
-			p.SignedInAt = signedIn
-			p.UpdatedAt = now.Unix()
-			profiles[matchIdx] = p
-			_ = s.writeProfileFileLocked(p)
 		}
 		if ledger.ActiveAccountID != p.ID {
 			closeOpenActivation(&ledger, now.UnixMilli())
@@ -770,18 +800,37 @@ func (s *Store) reconcileLocked(now time.Time) ([]Profile, Ledger, string, error
 	return profiles, ledger, resolvedAuth, nil
 }
 
+func credentialIsFresher(live, stored OAuthCredential) bool {
+	if live.Expires > stored.Expires {
+		return true
+	}
+	if live.Expires < stored.Expires {
+		return false
+	}
+	if live.DpopNonce != "" && live.DpopNonce != stored.DpopNonce {
+		return true
+	}
+	return live.Access != "" && live.Access != stored.Access
+}
+
 func (s *Store) activateProfileLocked(ledger *Ledger, target Profile, reason string, now time.Time) error {
 	if s.cfg.ActiveAuthPath == "" {
 		return errors.New("active_auth_path is not configured")
 	}
+	// Write signed-in.json first so a failure there aborts before changing Pi's active auth.json.
+	if s.cfg.SignedInPath != "" && target.SignedInAt > 0 {
+		if err := writeSignedInTimestamp(s.cfg.SignedInPath, target.SignedInAt); err != nil {
+			return err
+		}
+	}
 	err := WithFileLock(s.cfg.ActiveAuthPath, defaultLockTimeout, func(resolved string) error {
-		// Before overwriting auth.json, harvest any fresher token on the outgoing active profile.
+		// Before overwriting auth.json, harvest any fresher token or DPoP nonce on the outgoing profile.
 		if current, ok, readErr := readAuthFileCredential(resolved); readErr == nil && ok {
 			if currentThumb := current.Fingerprint(); currentThumb != "" && currentThumb != target.DpopThumbprint {
 				profiles, loadErr := s.loadProfilesLocked()
 				if loadErr == nil {
 					for _, existing := range profiles {
-						if existing.DpopThumbprint == currentThumb && current.Expires > existing.Credential.Expires {
+						if existing.DpopThumbprint == currentThumb && credentialIsFresher(current, existing.Credential) {
 							existing.Credential = current
 							existing.UpdatedAt = now.Unix()
 							_ = s.writeProfileFileLocked(existing)
@@ -795,11 +844,6 @@ func (s *Store) activateProfileLocked(ledger *Ledger, target Profile, reason str
 	})
 	if err != nil {
 		return err
-	}
-	if s.cfg.SignedInPath != "" && target.SignedInAt > 0 {
-		if err := writeSignedInTimestamp(s.cfg.SignedInPath, target.SignedInAt); err != nil {
-			return err
-		}
 	}
 
 	nowMs := now.UnixMilli()
@@ -1123,6 +1167,7 @@ func readSignedInTimestamp(path string) int64 {
 	if err != nil {
 		return 0
 	}
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
 		return 0
@@ -1138,8 +1183,15 @@ func readSignedInTimestamp(path string) int64 {
 
 func writeSignedInTimestamp(path string, unixSeconds int64) error {
 	doc := make(map[string]any)
-	if raw, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		_ = json.Unmarshal(raw, &doc)
+	if raw, err := os.ReadFile(path); err == nil {
+		raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("parse existing signed-in.json: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	doc[ProviderID] = unixSeconds
 	out, err := json.MarshalIndent(doc, "", "  ")
@@ -1152,8 +1204,15 @@ func writeSignedInTimestamp(path string, unixSeconds int64) error {
 
 func writeProviderModelsCatalog(path string, providerCatalog json.RawMessage) error {
 	doc := make(map[string]json.RawMessage)
-	if raw, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		_ = json.Unmarshal(raw, &doc)
+	if raw, err := os.ReadFile(path); err == nil {
+		raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("parse existing models-store.json: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	doc[ProviderID] = providerCatalog
 	out, err := json.MarshalIndent(doc, "", "  ")

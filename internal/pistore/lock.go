@@ -10,11 +10,15 @@ import (
 	"time"
 )
 
-const (
+var (
 	// properLockfileStaleAge matches Pi's FileAuthStorageBackend proper-lockfile stale threshold (30s).
 	properLockfileStaleAge = 30 * time.Second
 	defaultLockTimeout     = 10 * time.Second
 )
+
+func setLockTimeoutForTest(d time.Duration) {
+	defaultLockTimeout = d
+}
 
 // ResolveTargetPath follows symlinks when path already exists as a symlink so writes
 // update the underlying shared auth.json instead of replacing a seat symlink.

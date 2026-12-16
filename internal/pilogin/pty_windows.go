@@ -85,21 +85,10 @@ func startPTYCommand(binary string, args []string, env []string) (ptyProcess, er
 	}
 
 	exe, finalArgs := resolveCommand(binary, args)
-	resolvedExe, lookErr := exec.LookPath(exe)
-	if lookErr == nil && resolvedExe != "" {
+	if resolvedExe, lookErr := exec.LookPath(exe); lookErr == nil && resolvedExe != "" {
 		exe = resolvedExe
 	}
-	lower := strings.ToLower(exe)
-	var cmdSlice []string
-	if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") {
-		comspec := os.Getenv("COMSPEC")
-		if comspec == "" {
-			comspec = "cmd.exe"
-		}
-		cmdSlice = append([]string{comspec, "/c", exe}, finalArgs...)
-	} else {
-		cmdSlice = append([]string{exe}, finalArgs...)
-	}
+	cmdSlice := append([]string{exe}, finalArgs...)
 
 	cmdLine16, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(cmdSlice))
 	if err != nil {

@@ -159,6 +159,7 @@ func (c *Client) fetchLive(ctx context.Context, store *pistore.Store, accountID 
 	}
 	cfg := store.Config()
 	cred := prof.Credential
+	origThumb := prof.DpopThumbprint
 
 	bearer := strings.TrimSpace(cred.Access)
 	refreshedOnce := false
@@ -190,7 +191,7 @@ func (c *Client) fetchLive(ctx context.Context, store *pistore.Store, accountID 
 		bearer = res.BearerToken
 		cred = res.Credential
 		refreshedOnce = true
-		_ = store.UpdateRefreshedCredential(accountID, cred, now)
+		_ = store.UpdateRefreshedCredential(accountID, origThumb, cred, now)
 	}
 
 	snap, status, reqErr := c.requestQuota(ctx, cfg.ProxyURL, bearer, now)
@@ -203,7 +204,7 @@ func (c *Client) fetchLive(ctx context.Context, store *pistore.Store, accountID 
 	if status == http.StatusUnauthorized && !refreshedOnce && strings.TrimSpace(cfg.PiBinary) != "" {
 		res, refErr := c.refreshToken(ctx, cfg.PiBinary, cfg.ProxyURL, cred)
 		if refErr == nil && res.BearerToken != "" {
-			_ = store.UpdateRefreshedCredential(accountID, res.Credential, now)
+			_ = store.UpdateRefreshedCredential(accountID, origThumb, res.Credential, now)
 			if retrySnap, retryStatus, retryErr := c.requestQuota(ctx, cfg.ProxyURL, res.BearerToken, now); retryErr == nil {
 				return retrySnap
 			} else {

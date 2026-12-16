@@ -501,6 +501,7 @@ const usageShellText = `  var TEXT = {
       copyLink: 'Copy link',
       copied: 'Copied to clipboard.',
       copyFailed: 'Copy failed; select the URL text directly.',
+      unpaidTermsNotice: 'Requests on the Google AI Ultra plan follow Google’s Unpaid Services terms: Google may log and review prompts and responses.',
       unpaidTermsLink: 'Unpaid Services terms',
       step2Title: 'Paste the loopback callback URL (if signing in from another device)',
       step2Hint: 'If your browser runs on this host, sign-in completes on its own. If your browser is on another machine and lands on a 127.0.0.1 error page, copy its full address bar URL and paste it here:',
@@ -570,6 +571,7 @@ const usageShellText = `  var TEXT = {
       copyLink: 'Sao chép liên kết',
       copied: 'Đã sao chép.',
       copyFailed: 'Không chép tự động được; hãy bôi đen URL để chép.',
+      unpaidTermsNotice: 'Các lượt gọi trên gói Google AI Ultra tuân theo Điều khoản Dịch vụ Không trả phí của Google: Google có thể ghi nhật ký và xem xét nội dung hỏi đáp.',
       unpaidTermsLink: 'Điều khoản Dịch vụ Không trả phí',
       step2Title: 'Dán URL callback loopback (nếu mở trình duyệt trên máy khác)',
       step2Hint: 'Nếu trình duyệt chạy ngay trên máy này, phiên sẽ tự hoàn tất. Nếu mở trên máy/điện thoại khác và trình duyệt báo không kết nối được 127.0.0.1, hãy chép toàn bộ URL trên thanh địa chỉ và dán vào đây:',
@@ -639,6 +641,7 @@ const usageShellText = `  var TEXT = {
       copyLink: '复制链接',
       copied: '已复制到剪贴板。',
       copyFailed: '复制失败，请直接选中链接文本复制。',
+      unpaidTermsNotice: 'Google AI Ultra 套餐上的请求适用 Google 免费服务条款：Google 可能会记录并审查提示词与回复。',
       unpaidTermsLink: '免费服务条款',
       step2Title: '粘贴本地回调 URL（若在其他设备上打开浏览器）',
       step2Hint: '如果浏览器运行在本机，授权后将自动完成。如果浏览器在另一台电脑或手机上并跳转到无法访问的 127.0.0.1 页面，请复制地址栏中的完整 URL 并粘贴到下方：',
@@ -1115,7 +1118,7 @@ const usageShellLogic = `  var POLL_MS = 2200;
             textNode.textContent = url;
             textNode.title = url;
           }
-          setText(byId('ultra-terms-text'), view.unpaid_terms_notice || '');
+          setText(byId('ultra-terms-text'), t('unpaidTermsNotice'));
           if (view.unpaid_terms_url && /^https:\/\//i.test(view.unpaid_terms_url)) {
             byId('ultra-terms-link').href = view.unpaid_terms_url;
           }

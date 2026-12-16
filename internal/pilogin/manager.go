@@ -35,7 +35,7 @@ const (
 	StatusError           = "error"
 )
 
-var authURLRegex = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/v2/auth\?[^\s"<>]+`)
+var authURLRegex = regexp.MustCompile(`(https://accounts\.google\.com/o/oauth2/v2/auth\?[^\s"<>]+)[\r\n]`)
 
 // StartInput configures a new `pi auth login google-ai-ultra --no-browser` session.
 type StartInput struct {
@@ -241,7 +241,15 @@ func (m *Manager) SubmitCallback(sessionID, rawCallbackURL string) (SessionView,
 		return SessionView{}, errors.New("sign-in session was not found or has expired")
 	}
 
+	now := m.now()
 	sess.mu.Lock()
+	if now.After(sess.expiresAt) && sess.status != StatusConnected {
+		sess.status = StatusError
+		sess.errMsg = "sign-in session expired; start a new sign-in"
+		sess.mu.Unlock()
+		_ = m.Cancel(sessionID)
+		return SessionView{}, errors.New("sign-in session expired; start a new sign-in")
+	}
 	if sess.status == StatusConnected {
 		view := sess.viewLocked()
 		sess.mu.Unlock()
@@ -266,6 +274,13 @@ func (m *Manager) SubmitCallback(sessionID, rawCallbackURL string) (SessionView,
 	}
 
 	sess.mu.Lock()
+	if m.now().After(sess.expiresAt) && sess.status != StatusConnected {
+		sess.status = StatusError
+		sess.errMsg = "sign-in session expired; start a new sign-in"
+		sess.mu.Unlock()
+		_ = m.Cancel(sessionID)
+		return SessionView{}, errors.New("sign-in session expired; start a new sign-in")
+	}
 	if sess.status == StatusConnected {
 		view := sess.viewLocked()
 		sess.mu.Unlock()
@@ -423,11 +438,11 @@ func (m *Manager) monitorSession(sess *loginSession) {
 }
 
 func extractGoogleAuthorizeURL(plain string) (authURL, redirectURI, state string, ok bool) {
-	match := authURLRegex.FindString(plain)
-	if match == "" {
+	sub := authURLRegex.FindStringSubmatch(plain)
+	if len(sub) < 2 {
 		return "", "", "", false
 	}
-	match = strings.TrimRight(match, ".,);]")
+	match := strings.TrimRight(sub[1], ".,);]")
 	parsed, err := url.Parse(match)
 	if err != nil || parsed.Scheme != "https" || !strings.EqualFold(parsed.Hostname(), "accounts.google.com") {
 		return "", "", "", false

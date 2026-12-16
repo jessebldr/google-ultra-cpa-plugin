@@ -270,3 +270,63 @@ exit 1
 		t.Fatalf("expected ErrSignInInvalid + AuthRejected, got res=%+v err=%v", rejectedRes, err)
 	}
 }
+
+func TestWindowsShimResolutionSplitAuthURLAndCallbackExpiry(t *testing.T) {
+	exeCmd, argsCmd := resolveCommandForOS("windows", `C:\Users\dev\AppData\Roaming\npm\pi.cmd`, []string{"auth", "print-bearer-token"})
+	if !strings.EqualFold(filepath.Base(exeCmd), "cmd.exe") && os.Getenv("COMSPEC") == "" {
+		t.Fatalf("expected cmd.exe wrapper for .cmd on Windows, got %q", exeCmd)
+	}
+	if len(argsCmd) < 3 || argsCmd[0] != "/c" || !strings.HasSuffix(argsCmd[1], "pi.cmd") {
+		t.Fatalf("unexpected Windows .cmd args: %v", argsCmd)
+	}
+	exeJS, argsJS := resolveCommandForOS("windows", `C:\pi\cli.js`, []string{"auth", "login"})
+	if exeJS != "node" || len(argsJS) < 2 || argsJS[0] != `C:\pi\cli.js` {
+		t.Fatalf("unexpected Windows .js resolution: exe=%q args=%v", exeJS, argsJS)
+	}
+
+	root := t.TempDir()
+	fakeBin := filepath.Join(root, "fake-pi")
+	if err := os.WriteFile(fakeBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := pistore.NewStore(pistore.ResolveConfig(pistore.Options{
+		ActiveAuthPath: filepath.Join(root, "auth.json"),
+		ProfilesDir:    filepath.Join(root, "profiles"),
+		SignedInPath:   filepath.Join(root, "signed-in.json"),
+		PiBinary:       fakeBin,
+		HomeDir:        root,
+	}))
+
+	starter := func(_ string, _ []string, _ []string) (ptyProcess, error) {
+		pty := newFakePTY()
+		go func() {
+			// Write URL split across two chunks mid-state before trailing newline!
+			_, _ = pty.outW.Write([]byte("Open this URL to sign in:\n  https://accounts.google.com/o/oauth2/v2/auth?client_id=test&redirect_uri=http%3A%2F%2F127.0.0.1%3A44111%2Foauth2callback&state=half1"))
+			time.Sleep(35 * time.Millisecond)
+			_, _ = pty.outW.Write([]byte("-half2-complete&nonce=n9\nPaste URL: "))
+			buf := make([]byte, 512)
+			_, _ = pty.inR.Read(buf)
+			pty.finish(1)
+		}()
+		return pty, nil
+	}
+
+	clock := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	mgr := NewManager(store, starter)
+	mgr.now = func() time.Time { return clock }
+	defer mgr.Shutdown()
+
+	view, err := mgr.Start(StartInput{Label: "Split URL Test", Activate: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !strings.Contains(view.AuthURL, "state=half1-half2-complete") {
+		t.Fatalf("expected complete URL after newline, got truncated %q", view.AuthURL)
+	}
+
+	// Advance clock past 10m deadline without calling Status; SubmitCallback must reject it.
+	clock = clock.Add(11 * time.Minute)
+	if _, err := mgr.SubmitCallback(view.SessionID, "http://127.0.0.1:44111/oauth2callback?code=c1&state=half1-half2-complete"); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected expired session error on late SubmitCallback, got %v", err)
+	}
+}

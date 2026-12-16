@@ -60,7 +60,7 @@ var pluginVersion = "dev"
 
 var (
 	hostAPI      atomic.Pointer[C.cliproxy_host_api]
-	pluginPlane  = newControlPlane(pistore.ResolveConfig(pistore.Options{}))
+	pluginPlane  = newControlPlane(pistore.Config{})
 	dispatchFunc = handleMethod
 )
 
@@ -246,9 +246,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 
 func configureLifecycle(raw []byte) {
 	var req lifecycleRequest
-	if json.Unmarshal(raw, &req) == nil && len(req.ConfigYAML) > 0 {
-		pluginPlane.configure(req.ConfigYAML)
-	}
+	_ = json.Unmarshal(raw, &req)
+	pluginPlane.configure(req.ConfigYAML)
 }
 
 func normalizeManagementPath(rawPath string) string {
