@@ -1,0 +1,1458 @@
+package ultravault
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const maxActivationHistory = 512
+
+// Config specifies the private vault directory and optional native Pi auth/session paths.
+type Config struct {
+	VaultDir          string
+	PiAuthPath        string
+	PiSignedInPath    string
+	PiModelsStorePath string
+	PiSessionGlobs    []string
+	SyncNativePi      bool
+	AutoRotateDefault bool
+	EndpointBridgeDef bool
+	PilotEndDate      string
+}
+
+// Options carries raw configuration settings before path expansion.
+type Options struct {
+	VaultDir          string
+	HostAuthDir       string
+	PiAuthPath        string
+	PiSignedInPath    string
+	PiModelsStorePath string
+	PiSessionGlobs    []string
+	SyncNativePi      *bool
+	AutoRotate        *bool
+	EndpointBridge    *bool
+	PilotEndDate      string
+	HomeDir           string
+}
+
+// ResolveConfig derives defaults for both standalone CLIProxyAPI hosts and multi-seat Pi hosts.
+func ResolveConfig(opts Options) Config {
+	home := strings.TrimSpace(opts.HomeDir)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+
+	seatsRoot := expandPath(strings.TrimSpace(os.Getenv("ROOM_SEATS")), home)
+	if seatsRoot == "" && home != "" {
+		seatsRoot = filepath.Join(home, ".room-seats")
+	}
+	multiSeatDir := ""
+	if seatsRoot != "" {
+		cand := filepath.Join(seatsRoot, "pi-accounts")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			multiSeatDir = cand
+		}
+	}
+
+	piAgentDir := expandPath(strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")), home)
+	if piAgentDir == "" && home != "" {
+		piAgentDir = filepath.Join(home, ".pi", "agent")
+	}
+
+	piAuth := expandPath(opts.PiAuthPath, home)
+	if piAuth == "" {
+		if multiSeatDir != "" {
+			piAuth = filepath.Join(multiSeatDir, "auth.json")
+		} else if piAgentDir != "" {
+			piAuth = filepath.Join(piAgentDir, "auth.json")
+		}
+	}
+
+	piParent := ""
+	if piAuth != "" {
+		piParent = filepath.Dir(piAuth)
+		if resolved, err := ResolveTargetPath(piAuth); err == nil && resolved != "" {
+			piParent = filepath.Dir(resolved)
+		}
+	}
+
+	signedIn := expandPath(opts.PiSignedInPath, home)
+	if signedIn == "" && piParent != "" {
+		signedIn = filepath.Join(piParent, "signed-in.json")
+	}
+	modelsStore := expandPath(opts.PiModelsStorePath, home)
+	if modelsStore == "" && piParent != "" {
+		modelsStore = filepath.Join(piParent, "models-store.json")
+	}
+
+	vaultDir := expandPath(opts.VaultDir, home)
+	if vaultDir == "" {
+		hostAuth := expandPath(opts.HostAuthDir, home)
+		switch {
+		case hostAuth != "":
+			vaultDir = filepath.Join(filepath.Dir(hostAuth), "google-ultra-cpa-vault")
+		case home != "":
+			vaultDir = filepath.Join(home, ".config", "google-ultra-cpa")
+		default:
+			vaultDir = filepath.Join(os.TempDir(), "google-ultra-cpa-vault")
+		}
+	}
+
+	endpointBridge := true
+	if opts.EndpointBridge != nil {
+		endpointBridge = *opts.EndpointBridge
+	}
+
+	syncPi := !endpointBridge
+	if opts.SyncNativePi != nil {
+		syncPi = *opts.SyncNativePi
+	} else if strings.TrimSpace(opts.PiAuthPath) != "" || strings.TrimSpace(opts.PiSignedInPath) != "" {
+		syncPi = true
+	}
+
+	var globs []string
+	for _, g := range opts.PiSessionGlobs {
+		if expanded := expandPath(g, home); expanded != "" {
+			globs = append(globs, expanded)
+		}
+	}
+	if len(globs) == 0 && syncPi {
+		if seatsRoot != "" {
+			if info, err := os.Stat(seatsRoot); err == nil && info.IsDir() {
+				globs = append(globs, filepath.Join(seatsRoot, "pi_*", "sessions", "**", "*.jsonl"))
+			}
+		}
+		if piAgentDir != "" {
+			globs = append(globs, filepath.Join(piAgentDir, "sessions", "**", "*.jsonl"))
+		}
+	}
+
+	autoRotate := false
+	if opts.AutoRotate != nil {
+		autoRotate = *opts.AutoRotate
+	}
+
+	pilotEnd := strings.TrimSpace(opts.PilotEndDate)
+	if _, err := time.Parse("2006-01-02", pilotEnd); err != nil {
+		pilotEnd = DefaultPilotEndDate
+	}
+
+	return Config{
+		VaultDir:          vaultDir,
+		PiAuthPath:        piAuth,
+		PiSignedInPath:    signedIn,
+		PiModelsStorePath: modelsStore,
+		PiSessionGlobs:    globs,
+		SyncNativePi:      syncPi,
+		AutoRotateDefault: autoRotate,
+		EndpointBridgeDef: endpointBridge,
+		PilotEndDate:      pilotEnd,
+	}
+}
+
+func (c Config) PilotEndTime() time.Time {
+	t, err := time.Parse("2006-01-02", c.PilotEndDate)
+	if err != nil {
+		t, _ = time.Parse("2006-01-02", DefaultPilotEndDate)
+	}
+	return t.UTC().Add(24*time.Hour - time.Second)
+}
+
+func expandPath(raw, home string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if raw == "~" {
+		return home
+	}
+	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+		if home != "" {
+			return filepath.Join(home, raw[2:])
+		}
+	}
+	return filepath.Clean(raw)
+}
+
+// Account persists one Google AI Ultra account inside the plugin-owned private vault.
+// AccountID is permanent across re-logins; GrantGeneration increments whenever the OAuth grant is replaced.
+type Account struct {
+	ID              string       `json:"id"`
+	GrantGeneration uint64       `json:"grant_generation"`
+	Label           string       `json:"label"`
+	Note            string       `json:"note,omitempty"`
+	Email           string       `json:"email,omitempty"`
+	DpopThumbprint  string       `json:"dpop_thumbprint"`
+	SignedInAt      int64        `json:"signed_in_at"` // Original sign-in Unix seconds (never overwritten on switch)
+	CreatedAt       int64        `json:"created_at"`
+	UpdatedAt       int64        `json:"updated_at"`
+	Disabled        bool         `json:"disabled,omitempty"`
+	ProxyURL        string       `json:"proxy_url,omitempty"`
+	Priority        int          `json:"priority,omitempty"`
+	Weight          int          `json:"weight,omitempty"`
+	CooldownUntil   int64        `json:"cooldown_until,omitempty"`
+	CooldownReason  string       `json:"cooldown_reason,omitempty"`
+	Credential      PiCredential `json:"credential"`
+}
+
+// AccountSummary is the secret-free view of an Account exposed to UI and CPA projections.
+type AccountSummary struct {
+	ID              string    `json:"id"`
+	GrantGeneration uint64    `json:"grant_generation"`
+	ProjectionFile  string    `json:"projection_file"`
+	Label           string    `json:"label"`
+	Note            string    `json:"note,omitempty"`
+	Email           string    `json:"email,omitempty"`
+	DpopThumbprint  string    `json:"dpop_thumbprint"`
+	ActiveInPi      bool      `json:"active_in_pi"`
+	Disabled        bool      `json:"disabled"`
+	ProxyURL        string    `json:"proxy_url,omitempty"`
+	Priority        int       `json:"priority,omitempty"`
+	Weight          int       `json:"weight,omitempty"`
+	SignedInAt      time.Time `json:"signed_in_at,omitzero"`
+	ReauthDueAt     time.Time `json:"reauth_due_at,omitzero"`
+	ReauthWarning   bool      `json:"reauth_warning"`
+	ReauthExpired   bool      `json:"reauth_expired"`
+	AccessExpiresAt time.Time `json:"access_expires_at,omitzero"`
+	AccessTokenLive bool      `json:"access_token_live"`
+	CooldownUntil   time.Time `json:"cooldown_until,omitzero"`
+	CooldownReason  string    `json:"cooldown_reason,omitempty"`
+	CoolingDown     bool      `json:"cooling_down"`
+	HealthState     string    `json:"health_state"`
+}
+
+// CPAProjectionDocument is the secret-free scheduling record materialized into CPA's auth-dir ONLY in Mode B.
+// It holds no DPoP private key and no refresh token; the executor looks up AccountID in the private vault.
+type CPAProjectionDocument struct {
+	Type            string `json:"type"`
+	AuthKind        string `json:"auth_kind"`
+	AccountID       string `json:"account_id"`
+	GrantGeneration uint64 `json:"grant_generation"`
+	Label           string `json:"label"`
+	Email           string `json:"email,omitempty"`
+	Note            string `json:"note,omitempty"`
+	DpopThumbprint  string `json:"dpop_thumbprint,omitempty"`
+	SignedInAt      int64  `json:"signed_in_at,omitempty"`
+	ExpiresAt       string `json:"expires_at,omitempty"`
+	ProxyURL        string `json:"proxy_url,omitempty"`
+	Priority        int    `json:"priority,omitempty"`
+	Weight          int    `json:"weight,omitempty"`
+	Disabled        bool   `json:"disabled,omitempty"`
+}
+
+// ProjectionFileName returns the deterministic CPA scheduling filename for an account ID.
+func ProjectionFileName(accountID string) string {
+	return CPAProviderName + "-" + strings.ToLower(strings.TrimSpace(accountID)) + ".json"
+}
+
+// ActivationWindow records when an account was active in native Pi auth.json (Unix ms).
+type ActivationWindow struct {
+	AccountID     string `json:"account_id"`
+	ActivatedAt   int64  `json:"activated_at"`
+	DeactivatedAt int64  `json:"deactivated_at,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+// State persists vault-wide mode overrides, selected Pi account, and activation timeline.
+type State struct {
+	SelectedPiAccountID string             `json:"selected_pi_account_id,omitempty"`
+	EndpointBridge      *bool              `json:"endpoint_bridge,omitempty"`
+	AutoRotate          *bool              `json:"auto_rotate,omitempty"`
+	LastRotationAt      int64              `json:"last_rotation_at,omitempty"`
+	LastRotationReason  string             `json:"last_rotation_reason,omitempty"`
+	Activations         []ActivationWindow `json:"activations,omitempty"`
+}
+
+// Snapshot is a consistent point-in-time read of all vault accounts and runtime mode state.
+type Snapshot struct {
+	Accounts            []AccountSummary   `json:"accounts"`
+	SelectedPiAccountID string             `json:"selected_pi_account_id,omitempty"`
+	EndpointBridge      bool               `json:"endpoint_bridge"`
+	SyncNativePi        bool               `json:"sync_native_pi"`
+	AutoRotate          bool               `json:"auto_rotate"`
+	LastRotationAt      time.Time          `json:"last_rotation_at,omitzero"`
+	LastRotationReason  string             `json:"last_rotation_reason,omitempty"`
+	Activations         []ActivationWindow `json:"activations,omitempty"`
+	PilotEndDate        string             `json:"pilot_end_date"`
+	PilotEndAt          time.Time          `json:"pilot_end_at"`
+}
+
+// SaveLoginInput describes a newly completed or imported Pi google-ai-ultra grant.
+type SaveLoginInput struct {
+	TargetAccountID string
+	Label           string
+	Note            string
+	Email           string
+	ActivateInPi    bool
+	Credential      PiCredential
+	ModelsCatalog   json.RawMessage
+}
+
+// UpdateMetaInput edits non-secret account fields or clears an active cooldown.
+type UpdateMetaInput struct {
+	AccountID     string
+	Label         *string
+	Note          *string
+	Disabled      *bool
+	ClearCooldown bool
+}
+
+// RotationSignal supplies upstream quota and observed error telemetry to EvaluateAutoRotate.
+type RotationSignal struct {
+	HasUpstreamQuota    bool
+	RemainingPercentage float64
+	QuotaResetAt        time.Time
+	AuthRejected        bool
+	ObservedAllowanceAt time.Time
+	AllowanceResetAt    time.Time
+	ObservedBurst429At  time.Time
+	ObservedAuthErrAt   time.Time
+}
+
+// Vault is the single authoritative owner of Google AI Ultra accounts across Mode A and Mode B.
+type Vault struct {
+	mu  sync.Mutex
+	cfg Config
+}
+
+func NewVault(cfg Config) *Vault {
+	return &Vault{cfg: cfg}
+}
+
+func (v *Vault) Config() Config {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.cfg
+}
+
+func (v *Vault) Reconfigure(cfg Config) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.cfg = cfg
+}
+
+// EndpointBridgeEnabled returns the effective Mode B (true) vs Mode A (false) setting.
+func (v *Vault) EndpointBridgeEnabled() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	st := v.loadStateLocked()
+	return v.effectiveEndpointBridgeLocked(st)
+}
+
+func (v *Vault) SetRuntimeToggles(endpointBridge *bool, autoRotate *bool, now time.Time) (Snapshot, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if endpointBridge != nil {
+		b := *endpointBridge
+		st.EndpointBridge = &b
+	}
+	if autoRotate != nil {
+		a := *autoRotate
+		st.AutoRotate = &a
+	}
+	if err := v.writeStateLocked(st); err != nil {
+		return Snapshot{}, err
+	}
+	return v.buildSnapshotLocked(accounts, st, now), nil
+}
+
+func (v *Vault) Snapshot(now time.Time) (Snapshot, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return v.buildSnapshotLocked(accounts, st, now), nil
+}
+
+// GetAccount returns a copy of one stored Account (including its credential and GrantGeneration) for worker calls.
+func (v *Vault) GetAccount(accountID string, now time.Time) (*Account, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil, errors.New("account_id is required")
+	}
+	accounts, _, err := v.reconcileLocked(now.UTC())
+	if err != nil {
+		return nil, err
+	}
+	for i := range accounts {
+		if accounts[i].ID == accountID {
+			cp := accounts[i]
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("account %q was not found", accountID)
+}
+
+// CommitRefreshCAS atomically persists a token refresh produced by Pi's ModelRuntime ONLY when
+// GrantGeneration still matches expectedGeneration. Returns (false, nil) if a newer re-login superseded the grant.
+func (v *Vault) CommitRefreshCAS(accountID string, expectedGeneration uint64, updated PiCredential, now time.Time) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+
+	if err := updated.Validate(); err != nil {
+		return false, err
+	}
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return false, err
+	}
+	idx := -1
+	for i := range accounts {
+		if accounts[i].ID == accountID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	acc := accounts[idx]
+	if expectedGeneration > 0 && acc.GrantGeneration != expectedGeneration {
+		return false, nil
+	}
+	if acc.DpopThumbprint != "" && updated.Thumbprint() != "" && acc.DpopThumbprint != updated.Thumbprint() {
+		return false, nil
+	}
+	if !CredentialIsFresher(updated, acc.Credential) {
+		return true, nil
+	}
+
+	acc.Credential = updated
+	acc.DpopThumbprint = updated.Thumbprint()
+	acc.UpdatedAt = now.Unix()
+	if err := v.writeAccountLocked(acc); err != nil {
+		return false, err
+	}
+
+	if v.syncPiActiveLocked(st) && st.SelectedPiAccountID == acc.ID && v.cfg.PiAuthPath != "" {
+		_ = WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
+			cur, ok, readErr := readPiAuthCredential(resolved)
+			if readErr == nil && ok {
+				if cur.Thumbprint() != acc.DpopThumbprint || !CredentialIsFresher(acc.Credential, cur) {
+					return nil
+				}
+			}
+			return writePiAuthCredential(resolved, acc.Credential)
+		})
+	}
+	return true, nil
+}
+
+// SaveLogin stores a newly completed login or imported credential, incrementing GrantGeneration when updating an account.
+func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+
+	if err := input.Credential.Validate(); err != nil {
+		return AccountSummary{}, err
+	}
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return AccountSummary{}, err
+	}
+
+	thumb := input.Credential.Thumbprint()
+	targetIdx := -1
+	if tid := strings.TrimSpace(input.TargetAccountID); tid != "" {
+		for i := range accounts {
+			if accounts[i].ID == tid {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	if targetIdx < 0 && thumb != "" {
+		for i := range accounts {
+			if accounts[i].DpopThumbprint == thumb {
+				targetIdx = i
+				break
+			}
+		}
+	}
+
+	var saved Account
+	if targetIdx >= 0 {
+		saved = accounts[targetIdx]
+		saved.GrantGeneration++
+		saved.DpopThumbprint = thumb
+		saved.SignedInAt = now.Unix()
+		saved.UpdatedAt = now.Unix()
+		saved.CooldownUntil = 0
+		saved.CooldownReason = ""
+		saved.Disabled = false
+		saved.Credential = input.Credential
+		if lbl := strings.TrimSpace(input.Label); lbl != "" {
+			saved.Label = lbl
+		}
+		if note := strings.TrimSpace(input.Note); note != "" {
+			saved.Note = note
+		}
+		if email := strings.TrimSpace(input.Email); email != "" {
+			saved.Email = email
+		}
+		accounts[targetIdx] = saved
+	} else {
+		id := v.uniqueAccountIDLocked(accounts)
+		lbl := strings.TrimSpace(input.Label)
+		if lbl == "" {
+			if strings.TrimSpace(input.Email) != "" {
+				lbl = strings.TrimSpace(input.Email)
+			} else {
+				lbl = fmt.Sprintf("Google Ultra %d", len(accounts)+1)
+			}
+		}
+		saved = Account{
+			ID:              id,
+			GrantGeneration: 1,
+			Label:           lbl,
+			Note:            strings.TrimSpace(input.Note),
+			Email:           strings.TrimSpace(input.Email),
+			DpopThumbprint:  thumb,
+			SignedInAt:      now.Unix(),
+			CreatedAt:       now.Unix(),
+			UpdatedAt:       now.Unix(),
+			Credential:      input.Credential,
+		}
+		accounts = append(accounts, saved)
+	}
+
+	if err := v.writeAccountLocked(saved); err != nil {
+		return AccountSummary{}, err
+	}
+
+	shouldSyncPi := v.syncPiActiveLocked(st) && (input.ActivateInPi || st.SelectedPiAccountID == "" || st.SelectedPiAccountID == saved.ID)
+	if input.ActivateInPi && v.cfg.PiAuthPath != "" {
+		shouldSyncPi = true
+	}
+	if shouldSyncPi && v.cfg.PiAuthPath != "" {
+		if err := v.projectToNativePiLocked(&st, saved, input.ModelsCatalog, "login", now); err != nil {
+			return AccountSummary{}, err
+		}
+	} else {
+		if len(bytes.TrimSpace(input.ModelsCatalog)) > 0 && v.syncPiActiveLocked(st) && v.cfg.PiModelsStorePath != "" {
+			_ = writePiModelsCatalog(v.cfg.PiModelsStorePath, input.ModelsCatalog)
+		}
+		if err := v.writeStateLocked(st); err != nil {
+			return AccountSummary{}, err
+		}
+	}
+
+	return summarizeAccount(saved, st.SelectedPiAccountID == saved.ID, now), nil
+}
+
+// ActivateInPi switches native Pi's auth.json and signed-in.json to accountID, preserving the account's original SignedInAt.
+func (v *Vault) ActivateInPi(accountID string, modelsCatalog json.RawMessage, reason string, now time.Time) (AccountSummary, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+	accountID = strings.TrimSpace(accountID)
+
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return AccountSummary{}, err
+	}
+	var target *Account
+	for i := range accounts {
+		if accounts[i].ID == accountID {
+			target = &accounts[i]
+			break
+		}
+	}
+	if target == nil {
+		return AccountSummary{}, fmt.Errorf("account %q was not found", accountID)
+	}
+	if target.Disabled {
+		return AccountSummary{}, fmt.Errorf("account %q is disabled; enable it before activating", target.Label)
+	}
+	if reason == "" {
+		reason = "manual"
+	}
+	if err := v.projectToNativePiLocked(&st, *target, modelsCatalog, reason, now); err != nil {
+		return AccountSummary{}, err
+	}
+	return summarizeAccount(*target, true, now), nil
+}
+
+func (v *Vault) UpdateMeta(input UpdateMetaInput, now time.Time) (AccountSummary, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+	id := strings.TrimSpace(input.AccountID)
+
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return AccountSummary{}, err
+	}
+	idx := -1
+	for i := range accounts {
+		if accounts[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return AccountSummary{}, fmt.Errorf("account %q was not found", id)
+	}
+	acc := accounts[idx]
+	if input.Label != nil {
+		lbl := strings.TrimSpace(*input.Label)
+		if lbl == "" {
+			return AccountSummary{}, errors.New("account label cannot be empty")
+		}
+		if len(lbl) > 120 {
+			lbl = lbl[:120]
+		}
+		acc.Label = lbl
+	}
+	if input.Note != nil {
+		note := strings.TrimSpace(*input.Note)
+		if len(note) > 280 {
+			note = note[:280]
+		}
+		acc.Note = note
+	}
+	if input.Disabled != nil {
+		if *input.Disabled && v.syncPiActiveLocked(st) && st.SelectedPiAccountID == acc.ID {
+			return AccountSummary{}, errors.New("switch Pi to another account before disabling the active Pi account")
+		}
+		acc.Disabled = *input.Disabled
+	}
+	if input.ClearCooldown {
+		acc.CooldownUntil = 0
+		acc.CooldownReason = ""
+	}
+	acc.UpdatedAt = now.Unix()
+	if err := v.writeAccountLocked(acc); err != nil {
+		return AccountSummary{}, err
+	}
+	return summarizeAccount(acc, st.SelectedPiAccountID == acc.ID, now), nil
+}
+
+func (v *Vault) Delete(accountID string, removeActiveFromPi bool, now time.Time) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+	id := strings.TrimSpace(accountID)
+
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return err
+	}
+	var target *Account
+	for i := range accounts {
+		if accounts[i].ID == id {
+			target = &accounts[i]
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("account %q was not found", id)
+	}
+	if st.SelectedPiAccountID == target.ID {
+		if v.syncPiActiveLocked(st) && !removeActiveFromPi {
+			return errors.New("switch Pi to another account or confirm signing out Pi's active auth.json before deleting")
+		}
+		if removeActiveFromPi && v.cfg.PiAuthPath != "" {
+			if err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
+				return removePiAuthCredential(resolved)
+			}); err != nil {
+				return err
+			}
+		}
+		closeOpenActivation(&st, now.UnixMilli())
+		st.SelectedPiAccountID = ""
+		if err := v.writeStateLocked(st); err != nil {
+			return err
+		}
+	}
+	accFile := filepath.Join(v.accountsDirLocked(), target.ID+".json")
+	if err := os.Remove(accFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// ParkAccount marks an account as cooling down until resetAt (e.g. after 0% quota or monthly allowance 429).
+func (v *Vault) ParkAccount(accountID string, reason string, until time.Time, now time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	accounts, err := v.loadAccountsLocked()
+	if err != nil {
+		return
+	}
+	for i := range accounts {
+		if accounts[i].ID == accountID {
+			if until.After(now) {
+				accounts[i].CooldownUntil = until.UTC().Unix()
+				accounts[i].CooldownReason = reason
+				accounts[i].UpdatedAt = now.UTC().Unix()
+				_ = v.writeAccountLocked(accounts[i])
+			}
+			return
+		}
+	}
+}
+
+// EvaluateAutoRotate switches native Pi's auth.json to the healthiest standby account when auto_rotate is enabled.
+func (v *Vault) EvaluateAutoRotate(signals map[string]RotationSignal, modelsCatalog json.RawMessage, now time.Time) (string, string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return "", "", err
+	}
+	if !v.effectiveAutoRotateLocked(st) || !v.syncPiActiveLocked(st) || st.SelectedPiAccountID == "" || len(accounts) < 2 {
+		return "", "", nil
+	}
+
+	activeIdx := -1
+	for i := range accounts {
+		if accounts[i].ID == st.SelectedPiAccountID {
+			activeIdx = i
+			break
+		}
+	}
+	if activeIdx < 0 {
+		return "", "", nil
+	}
+	active := &accounts[activeIdx]
+	activeSinceMs := currentActivationStartMs(st, active.ID)
+	sig := signals[active.ID]
+
+	trigger := ""
+	coolUntil := int64(0)
+	reauthDue := time.Unix(active.SignedInAt, 0).UTC().Add(SignInWindow)
+	switch {
+	case active.SignedInAt > 0 && !reauthDue.After(now):
+		trigger = "7d_sign_in_expired"
+	case sig.AuthRejected:
+		trigger = "auth_rejected"
+	case !sig.ObservedAuthErrAt.IsZero() && sig.ObservedAuthErrAt.UnixMilli() >= activeSinceMs:
+		trigger = "observed_auth_error"
+	case sig.HasUpstreamQuota && sig.RemainingPercentage <= 0:
+		trigger = "quota_exhausted"
+		if !sig.QuotaResetAt.IsZero() && sig.QuotaResetAt.After(now) {
+			coolUntil = sig.QuotaResetAt.Unix()
+		} else {
+			coolUntil = now.Add(time.Hour).Unix()
+		}
+	case !sig.HasUpstreamQuota && !sig.ObservedAllowanceAt.IsZero() && sig.ObservedAllowanceAt.UnixMilli() >= activeSinceMs &&
+		((!sig.AllowanceResetAt.IsZero() && sig.AllowanceResetAt.After(now)) ||
+			(sig.AllowanceResetAt.IsZero() && now.Sub(sig.ObservedAllowanceAt) <= time.Hour)):
+		trigger = "monthly_allowance_429"
+		if !sig.AllowanceResetAt.IsZero() && sig.AllowanceResetAt.After(now) {
+			coolUntil = sig.AllowanceResetAt.Unix()
+		} else {
+			coolUntil = now.Add(time.Hour).Unix()
+		}
+	case !sig.ObservedBurst429At.IsZero() && sig.ObservedBurst429At.UnixMilli() >= activeSinceMs &&
+		now.Sub(sig.ObservedBurst429At) <= 5*time.Minute:
+		trigger = "rate_limit_429"
+		coolUntil = sig.ObservedBurst429At.Add(5 * time.Minute).Unix()
+	}
+
+	if trigger == "" {
+		return "", "", nil
+	}
+	if coolUntil > now.Unix() {
+		active.CooldownUntil = coolUntil
+		active.CooldownReason = trigger
+		active.UpdatedAt = now.Unix()
+		_ = v.writeAccountLocked(*active)
+	}
+
+	bestIdx := -1
+	bestScore := -1.0
+	for i := range accounts {
+		cand := accounts[i]
+		if cand.ID == active.ID || cand.Disabled || cand.CooldownUntil > now.Unix() {
+			continue
+		}
+		candDue := time.Unix(cand.SignedInAt, 0).UTC().Add(SignInWindow)
+		if cand.SignedInAt > 0 && !candDue.After(now) {
+			continue
+		}
+		cs := signals[cand.ID]
+		if cs.AuthRejected || (cs.HasUpstreamQuota && cs.RemainingPercentage <= 0) {
+			continue
+		}
+		score := 50.0
+		if cs.HasUpstreamQuota {
+			score = cs.RemainingPercentage * 1000
+		}
+		score += max(0, candDue.Sub(now).Hours()/24.0)
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return "", "", nil
+	}
+
+	chosen := accounts[bestIdx]
+	st.LastRotationAt = now.Unix()
+	st.LastRotationReason = fmt.Sprintf("%s -> %s (%s)", active.Label, chosen.Label, trigger)
+	if err := v.projectToNativePiLocked(&st, chosen, modelsCatalog, "auto_rotate:"+trigger, now); err != nil {
+		return "", "", err
+	}
+	return chosen.ID, trigger, nil
+}
+
+// BuildProjectionBuilds returns the secret-free CPA scheduling documents for Mode B reconciliation.
+func (v *Vault) BuildProjections(now time.Time) ([]CPAProjectionDocument, bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now = now.UTC()
+	accounts, st, err := v.reconcileLocked(now)
+	if err != nil {
+		return nil, false, err
+	}
+	bridgeOn := v.effectiveEndpointBridgeLocked(st)
+	if !bridgeOn {
+		return nil, false, nil
+	}
+	docs := make([]CPAProjectionDocument, 0, len(accounts))
+	for _, acc := range accounts {
+		expStr := ""
+		if exp := acc.Credential.ExpiresTime(); !exp.IsZero() {
+			expStr = exp.Format(time.RFC3339)
+		}
+		docs = append(docs, CPAProjectionDocument{
+			Type:            CPAProviderName,
+			AuthKind:        "oauth",
+			AccountID:       acc.ID,
+			GrantGeneration: acc.GrantGeneration,
+			Label:           acc.Label,
+			Email:           acc.Email,
+			Note:            acc.Note,
+			DpopThumbprint:  acc.DpopThumbprint,
+			SignedInAt:      acc.SignedInAt,
+			ExpiresAt:       expStr,
+			ProxyURL:        acc.ProxyURL,
+			Priority:        acc.Priority,
+			Weight:          acc.Weight,
+			Disabled:        acc.Disabled,
+		})
+	}
+	return docs, true, nil
+}
+
+// AccountAt attributes a local Pi .jsonl session timestamp (Unix ms) to the active account at that moment.
+func AccountAt(activations []ActivationWindow, accounts []AccountSummary, timestampMs int64) string {
+	for i := len(activations) - 1; i >= 0; i-- {
+		w := activations[i]
+		if timestampMs < w.ActivatedAt {
+			continue
+		}
+		if w.DeactivatedAt == 0 || timestampMs < w.DeactivatedAt {
+			return w.AccountID
+		}
+	}
+	if len(accounts) == 1 && !accounts[0].SignedInAt.IsZero() && timestampMs >= accounts[0].SignedInAt.UnixMilli() {
+		return accounts[0].ID
+	}
+	return ""
+}
+
+// ---- Internal vault reconciliation & file helpers ----
+
+func (v *Vault) effectiveEndpointBridgeLocked(st State) bool {
+	if st.EndpointBridge != nil {
+		return *st.EndpointBridge
+	}
+	return v.cfg.EndpointBridgeDef
+}
+
+func (v *Vault) effectiveAutoRotateLocked(st State) bool {
+	if st.AutoRotate != nil {
+		return *st.AutoRotate
+	}
+	return v.cfg.AutoRotateDefault
+}
+
+func (v *Vault) syncPiActiveLocked(st State) bool {
+	if v.cfg.SyncNativePi {
+		return true
+	}
+	return !v.effectiveEndpointBridgeLocked(st)
+}
+
+func (v *Vault) accountsDirLocked() string {
+	return filepath.Join(v.cfg.VaultDir, "accounts")
+}
+
+func (v *Vault) statePathLocked() string {
+	return filepath.Join(v.cfg.VaultDir, "state.json")
+}
+
+func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
+	if v.cfg.VaultDir != "" {
+		if err := os.MkdirAll(v.accountsDirLocked(), 0o700); err != nil {
+			return nil, State{}, err
+		}
+	}
+	accounts, err := v.loadAccountsLocked()
+	if err != nil {
+		return nil, State{}, err
+	}
+	st := v.loadStateLocked()
+
+	if !v.syncPiActiveLocked(st) || strings.TrimSpace(v.cfg.PiAuthPath) == "" {
+		return accounts, st, nil
+	}
+
+	resolvedAuth, err := ResolveTargetPath(v.cfg.PiAuthPath)
+	if err != nil {
+		return accounts, st, nil
+	}
+
+	var liveCred PiCredential
+	hasLive := false
+	confirmedAbsent := false
+
+	if info, statErr := os.Stat(resolvedAuth); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			confirmedAbsent = true
+		}
+	} else if !info.IsDir() {
+		var innerErr error
+		lockErr := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(target string) error {
+			c, ok, readErr := readPiAuthCredential(target)
+			innerErr = readErr
+			if readErr == nil {
+				if ok {
+					liveCred = c
+					hasLive = true
+				} else {
+					confirmedAbsent = true
+				}
+			}
+			return nil
+		})
+		if lockErr != nil || innerErr != nil {
+			// Lock contention or transient read failure never records a false sign-out.
+			return accounts, st, nil
+		}
+	}
+
+	if !hasLive {
+		if confirmedAbsent && st.SelectedPiAccountID != "" {
+			closeOpenActivation(&st, now.UnixMilli())
+			st.SelectedPiAccountID = ""
+			_ = v.writeStateLocked(st)
+		}
+		return accounts, st, nil
+	}
+
+	thumb := liveCred.Thumbprint()
+	matchIdx := -1
+	for i := range accounts {
+		if thumb != "" && accounts[i].DpopThumbprint == thumb {
+			matchIdx = i
+			break
+		}
+	}
+
+	stateDirty := false
+	if matchIdx >= 0 {
+		acc := accounts[matchIdx]
+		if CredentialIsFresher(liveCred, acc.Credential) {
+			acc.Credential = liveCred
+			acc.UpdatedAt = now.Unix()
+			accounts[matchIdx] = acc
+			_ = v.writeAccountLocked(acc)
+		}
+		if acc.SignedInAt <= 0 {
+			if signedAt := readPiSignedInTimestamp(v.cfg.PiSignedInPath); signedAt > 0 {
+				acc.SignedInAt = signedAt
+				acc.UpdatedAt = now.Unix()
+				accounts[matchIdx] = acc
+				_ = v.writeAccountLocked(acc)
+			}
+		}
+		if st.SelectedPiAccountID != acc.ID {
+			closeOpenActivation(&st, now.UnixMilli())
+			st.SelectedPiAccountID = acc.ID
+			startMs := now.UnixMilli()
+			if len(st.Activations) == 0 && acc.SignedInAt > 0 {
+				startMs = acc.SignedInAt * 1000
+			}
+			st.Activations = appendActivation(st.Activations, ActivationWindow{
+				AccountID:   acc.ID,
+				ActivatedAt: startMs,
+				Reason:      "reconciled",
+			})
+			stateDirty = true
+		}
+	} else {
+		// Adopt a pre-existing or externally CLI-logged-in Pi auth.json grant into the vault without overwriting it.
+		signedAt := readPiSignedInTimestamp(v.cfg.PiSignedInPath)
+		if signedAt <= 0 {
+			if info, statErr := os.Stat(resolvedAuth); statErr == nil {
+				signedAt = info.ModTime().UTC().Unix()
+			} else {
+				signedAt = now.Unix()
+			}
+		}
+		id := v.uniqueAccountIDLocked(accounts)
+		adopted := Account{
+			ID:              id,
+			GrantGeneration: 1,
+			Label:           fmt.Sprintf("Google Ultra %d", len(accounts)+1),
+			DpopThumbprint:  thumb,
+			SignedInAt:      signedAt,
+			CreatedAt:       now.Unix(),
+			UpdatedAt:       now.Unix(),
+			Credential:      liveCred,
+		}
+		if err := v.writeAccountLocked(adopted); err != nil {
+			return nil, State{}, err
+		}
+		accounts = append(accounts, adopted)
+
+		closeOpenActivation(&st, now.UnixMilli())
+		st.SelectedPiAccountID = adopted.ID
+		startMs := now.UnixMilli()
+		if len(st.Activations) == 0 && signedAt > 0 {
+			startMs = signedAt * 1000
+		}
+		st.Activations = appendActivation(st.Activations, ActivationWindow{
+			AccountID:   adopted.ID,
+			ActivatedAt: startMs,
+			Reason:      "adopted",
+		})
+		stateDirty = true
+	}
+
+	if stateDirty {
+		_ = v.writeStateLocked(st)
+	}
+	return accounts, st, nil
+}
+
+func (v *Vault) projectToNativePiLocked(st *State, target Account, modelsCatalog json.RawMessage, reason string, now time.Time) error {
+	if strings.TrimSpace(v.cfg.PiAuthPath) == "" {
+		return errors.New("pi_auth_path is not configured")
+	}
+	signedAt := target.SignedInAt
+	if signedAt <= 0 {
+		signedAt = now.Unix()
+	}
+	if v.cfg.PiSignedInPath != "" {
+		if err := writePiSignedInTimestamp(v.cfg.PiSignedInPath, signedAt); err != nil {
+			return err
+		}
+	}
+	if len(bytes.TrimSpace(modelsCatalog)) > 0 && v.cfg.PiModelsStorePath != "" {
+		if err := writePiModelsCatalog(v.cfg.PiModelsStorePath, modelsCatalog); err != nil {
+			return err
+		}
+	}
+	err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
+		if cur, ok, readErr := readPiAuthCredential(resolved); readErr == nil && ok {
+			if curThumb := cur.Thumbprint(); curThumb != "" && curThumb != target.DpopThumbprint {
+				if existingList, loadErr := v.loadAccountsLocked(); loadErr == nil {
+					for _, ex := range existingList {
+						if ex.DpopThumbprint == curThumb && CredentialIsFresher(cur, ex.Credential) {
+							ex.Credential = cur
+							ex.UpdatedAt = now.Unix()
+							_ = v.writeAccountLocked(ex)
+							break
+						}
+					}
+				}
+			}
+		}
+		return writePiAuthCredential(resolved, target.Credential)
+	})
+	if err != nil {
+		return err
+	}
+
+	nowMs := now.UnixMilli()
+	if st.SelectedPiAccountID != target.ID || currentActivationStartMs(*st, target.ID) == 0 {
+		closeOpenActivation(st, nowMs)
+		st.SelectedPiAccountID = target.ID
+		st.Activations = appendActivation(st.Activations, ActivationWindow{
+			AccountID:   target.ID,
+			ActivatedAt: nowMs,
+			Reason:      reason,
+		})
+	}
+	return v.writeStateLocked(*st)
+}
+
+func (v *Vault) buildSnapshotLocked(accounts []Account, st State, now time.Time) Snapshot {
+	summaries := make([]AccountSummary, 0, len(accounts))
+	for _, acc := range accounts {
+		summaries = append(summaries, summarizeAccount(acc, st.SelectedPiAccountID == acc.ID, now))
+	}
+	sort.SliceStable(summaries, func(i, j int) bool {
+		if summaries[i].ActiveInPi != summaries[j].ActiveInPi {
+			return summaries[i].ActiveInPi
+		}
+		if summaries[i].Disabled != summaries[j].Disabled {
+			return !summaries[i].Disabled
+		}
+		return strings.ToLower(summaries[i].Label) < strings.ToLower(summaries[j].Label)
+	})
+	var lastRot time.Time
+	if st.LastRotationAt > 0 {
+		lastRot = time.Unix(st.LastRotationAt, 0).UTC()
+	}
+	acts := make([]ActivationWindow, len(st.Activations))
+	copy(acts, st.Activations)
+
+	return Snapshot{
+		Accounts:            summaries,
+		SelectedPiAccountID: st.SelectedPiAccountID,
+		EndpointBridge:      v.effectiveEndpointBridgeLocked(st),
+		SyncNativePi:        v.syncPiActiveLocked(st),
+		AutoRotate:          v.effectiveAutoRotateLocked(st),
+		LastRotationAt:      lastRot,
+		LastRotationReason:  st.LastRotationReason,
+		Activations:         acts,
+		PilotEndDate:        v.cfg.PilotEndDate,
+		PilotEndAt:          v.cfg.PilotEndTime(),
+	}
+}
+
+func summarizeAccount(acc Account, activeInPi bool, now time.Time) AccountSummary {
+	var signedIn, reauthDue time.Time
+	reauthWarn, reauthExp := false, false
+	if acc.SignedInAt > 0 {
+		signedIn = time.Unix(acc.SignedInAt, 0).UTC()
+		reauthDue = signedIn.Add(SignInWindow)
+		rem := reauthDue.Sub(now)
+		reauthExp = rem <= 0
+		reauthWarn = !reauthExp && rem <= ReauthWarningLead
+	}
+	accessExp := acc.Credential.ExpiresTime()
+	accessLive := !accessExp.IsZero() && accessExp.After(now)
+
+	var coolUntil time.Time
+	cooling := false
+	if acc.CooldownUntil > 0 {
+		coolUntil = time.Unix(acc.CooldownUntil, 0).UTC()
+		cooling = coolUntil.After(now)
+	}
+
+	state := "ready"
+	switch {
+	case acc.Disabled:
+		state = "disabled"
+	case reauthExp:
+		state = "reauth_due"
+	case cooling:
+		state = "cooling"
+	case reauthWarn:
+		state = "warning"
+	case activeInPi:
+		state = "active_pi"
+	}
+
+	return AccountSummary{
+		ID:              acc.ID,
+		GrantGeneration: acc.GrantGeneration,
+		ProjectionFile:  ProjectionFileName(acc.ID),
+		Label:           acc.Label,
+		Note:            acc.Note,
+		Email:           acc.Email,
+		DpopThumbprint:  acc.DpopThumbprint,
+		ActiveInPi:      activeInPi,
+		Disabled:        acc.Disabled,
+		ProxyURL:        acc.ProxyURL,
+		Priority:        acc.Priority,
+		Weight:          acc.Weight,
+		SignedInAt:      signedIn,
+		ReauthDueAt:     reauthDue,
+		ReauthWarning:   reauthWarn,
+		ReauthExpired:   reauthExp,
+		AccessExpiresAt: accessExp,
+		AccessTokenLive: accessLive,
+		CooldownUntil:   coolUntil,
+		CooldownReason:  acc.CooldownReason,
+		CoolingDown:     cooling,
+		HealthState:     state,
+	}
+}
+
+func (v *Vault) uniqueAccountIDLocked(existing []Account) string {
+	taken := make(map[string]struct{}, len(existing))
+	for _, a := range existing {
+		taken[a.ID] = struct{}{}
+	}
+	for {
+		cand := randomAccountID()
+		if _, used := taken[cand]; !used {
+			return cand
+		}
+	}
+}
+
+func (v *Vault) loadAccountsLocked() ([]Account, error) {
+	dir := v.accountsDirLocked()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	accounts := make([]Account, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var a Account
+		if json.Unmarshal(raw, &a) != nil || a.ID == "" {
+			continue
+		}
+		if a.GrantGeneration == 0 {
+			a.GrantGeneration = 1
+		}
+		if a.DpopThumbprint == "" {
+			a.DpopThumbprint = a.Credential.Thumbprint()
+		}
+		accounts = append(accounts, a)
+	}
+	sort.Slice(accounts, func(i, j int) bool {
+		if accounts[i].CreatedAt != accounts[j].CreatedAt {
+			return accounts[i].CreatedAt < accounts[j].CreatedAt
+		}
+		return accounts[i].ID < accounts[j].ID
+	})
+	return accounts, nil
+}
+
+func (v *Vault) writeAccountLocked(a Account) error {
+	raw, err := json.MarshalIndent(a, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return AtomicWritePrivate(filepath.Join(v.accountsDirLocked(), a.ID+".json"), raw)
+}
+
+func (v *Vault) loadStateLocked() State {
+	raw, err := os.ReadFile(v.statePathLocked())
+	if err != nil {
+		return State{}
+	}
+	var st State
+	if json.Unmarshal(raw, &st) != nil {
+		return State{}
+	}
+	return st
+}
+
+func (v *Vault) writeStateLocked(st State) error {
+	if len(st.Activations) > maxActivationHistory {
+		st.Activations = st.Activations[len(st.Activations)-maxActivationHistory:]
+	}
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return AtomicWritePrivate(v.statePathLocked(), raw)
+}
+
+func currentActivationStartMs(st State, accountID string) int64 {
+	for i := len(st.Activations) - 1; i >= 0; i-- {
+		if st.Activations[i].AccountID == accountID && st.Activations[i].DeactivatedAt == 0 {
+			return st.Activations[i].ActivatedAt
+		}
+	}
+	return 0
+}
+
+func closeOpenActivation(st *State, atMs int64) {
+	for i := range st.Activations {
+		if st.Activations[i].DeactivatedAt == 0 {
+			if atMs < st.Activations[i].ActivatedAt {
+				atMs = st.Activations[i].ActivatedAt
+			}
+			st.Activations[i].DeactivatedAt = atMs
+		}
+	}
+}
+
+func appendActivation(list []ActivationWindow, next ActivationWindow) []ActivationWindow {
+	list = append(list, next)
+	if len(list) > maxActivationHistory {
+		list = list[len(list)-maxActivationHistory:]
+	}
+	return list
+}
+
+func readPiAuthCredential(resolvedPath string) (PiCredential, bool, error) {
+	raw, err := os.ReadFile(resolvedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return PiCredential{}, false, nil
+		}
+		return PiCredential{}, false, err
+	}
+	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+	if len(raw) == 0 {
+		return PiCredential{}, false, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return PiCredential{}, false, err
+	}
+	entry, ok := doc[PiProviderID]
+	if !ok || len(bytes.TrimSpace(entry)) == 0 {
+		return PiCredential{}, false, nil
+	}
+	var cred PiCredential
+	if err := json.Unmarshal(entry, &cred); err != nil {
+		return PiCredential{}, false, err
+	}
+	if err := cred.Validate(); err != nil {
+		return PiCredential{}, false, err
+	}
+	return cred, true, nil
+}
+
+func writePiAuthCredential(resolvedPath string, cred PiCredential) error {
+	doc := make(map[string]json.RawMessage)
+	if raw, err := os.ReadFile(resolvedPath); err == nil {
+		raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("parse existing auth.json: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	encoded, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	doc[PiProviderID] = encoded
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	return AtomicWritePrivate(resolvedPath, out)
+}
+
+func removePiAuthCredential(resolvedPath string) error {
+	raw, err := os.ReadFile(resolvedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+	if len(raw) == 0 {
+		return nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	delete(doc, PiProviderID)
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	return AtomicWritePrivate(resolvedPath, out)
+}
+
+func readPiSignedInTimestamp(path string) int64 {
+	if strings.TrimSpace(path) == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil {
+		return 0
+	}
+	switch val := doc[PiProviderID].(type) {
+	case float64:
+		return int64(val)
+	case int64:
+		return val
+	}
+	return 0
+}
+
+func writePiSignedInTimestamp(path string, unixSeconds int64) error {
+	doc := make(map[string]any)
+	if raw, err := os.ReadFile(path); err == nil {
+		raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("parse existing signed-in.json: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	doc[PiProviderID] = unixSeconds
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	return AtomicWritePrivate(path, out)
+}
+
+func writePiModelsCatalog(path string, providerCatalog json.RawMessage) error {
+	doc := make(map[string]json.RawMessage)
+	if raw, err := os.ReadFile(path); err == nil {
+		raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("parse existing models-store.json: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	doc[PiProviderID] = providerCatalog
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	return AtomicWritePrivate(path, out)
+}

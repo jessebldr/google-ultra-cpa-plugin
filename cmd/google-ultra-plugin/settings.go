@@ -1,0 +1,316 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jessebldr/google-ultra-cpa-plugin/internal/piruntime"
+	"github.com/jessebldr/google-ultra-cpa-plugin/internal/ultravault"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"gopkg.in/yaml.v3"
+)
+
+type rawPluginSettings struct {
+	EndpointBridge              *bool    `yaml:"endpoint_bridge"`
+	AutoBootstrapPi             *bool    `yaml:"auto_bootstrap_pi"`
+	PiNpmVersion                string   `yaml:"pi_npm_version"`
+	PiPackageDir                string   `yaml:"pi_package_dir"`
+	PiBinary                    string   `yaml:"pi_binary"`
+	NodeBinary                  string   `yaml:"node_binary"`
+	NpmBinary                   string   `yaml:"npm_binary"`
+	VaultDir                    string   `yaml:"vault_dir"`
+	PiAuthPath                  string   `yaml:"pi_auth_path"`
+	PiSignedInPath              string   `yaml:"pi_signed_in_path"`
+	PiModelsStorePath           string   `yaml:"pi_models_store_path"`
+	PiSessionGlobs              []string `yaml:"pi_session_globs"`
+	SyncNativePi                *bool    `yaml:"sync_native_pi"`
+	AutoRotate                  *bool    `yaml:"auto_rotate"`
+	MinTokenInterval            string   `yaml:"min_token_interval"`
+	MaxTokenInterval            string   `yaml:"max_token_interval"`
+	PilotEndDate                string   `yaml:"pilot_end_date"`
+	LoginBaseURL                string   `yaml:"login_base_url"`
+	ProxyURL                    string   `yaml:"proxy_url"`
+	QuotaEndpointOverride       string   `yaml:"quota_endpoint_override"`
+	InteractionsBaseURLOverride string   `yaml:"interactions_base_url_override"`
+}
+
+func (r rawPluginSettings) isZero() bool {
+	return r.EndpointBridge == nil &&
+		r.AutoBootstrapPi == nil &&
+		r.PiNpmVersion == "" &&
+		r.PiPackageDir == "" &&
+		r.PiBinary == "" &&
+		r.NodeBinary == "" &&
+		r.NpmBinary == "" &&
+		r.VaultDir == "" &&
+		r.PiAuthPath == "" &&
+		r.PiSignedInPath == "" &&
+		r.PiModelsStorePath == "" &&
+		len(r.PiSessionGlobs) == 0 &&
+		r.SyncNativePi == nil &&
+		r.AutoRotate == nil &&
+		r.MinTokenInterval == "" &&
+		r.MaxTokenInterval == "" &&
+		r.PilotEndDate == "" &&
+		r.LoginBaseURL == "" &&
+		r.ProxyURL == "" &&
+		r.QuotaEndpointOverride == "" &&
+		r.InteractionsBaseURLOverride == ""
+}
+
+type pluginConfigSnapshot struct {
+	Generation                  uint64
+	HostAuthDir                 string
+	HostProxyURL                string
+	EndpointBridgeDefault       bool
+	EndpointBridgeExplicit      *bool
+	AutoBootstrapPi             bool
+	PiNpmVersion                string
+	PiPackageDir                string
+	PiBinary                    string
+	NodeBinary                  string
+	NpmBinary                   string
+	VaultDir                    string
+	PiAuthPath                  string
+	PiSignedInPath              string
+	PiModelsStorePath           string
+	PiSessionGlobs              []string
+	SyncNativePi                *bool
+	AutoRotate                  *bool
+	MinTokenInterval            time.Duration
+	MaxTokenInterval            time.Duration
+	PilotEndDate                string
+	LoginBaseURL                string
+	ProxyURL                    string
+	QuotaEndpointOverride       string
+	InteractionsBaseURLOverride string
+}
+
+func defaultConfigSnapshot() pluginConfigSnapshot {
+	return pluginConfigSnapshot{
+		EndpointBridgeDefault: true,
+		AutoBootstrapPi:       false,
+		PiNpmVersion:          piruntime.DefaultTestedPiVersion,
+		PilotEndDate:          ultravault.DefaultPilotEndDate,
+	}
+}
+
+func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (pluginConfigSnapshot, error) {
+	next := prev
+	if next.PiNpmVersion == "" {
+		next.PiNpmVersion = piruntime.DefaultTestedPiVersion
+	}
+	if next.PilotEndDate == "" {
+		next.PilotEndDate = ultravault.DefaultPilotEndDate
+	}
+	if len(strings.TrimSpace(string(configYAML))) == 0 {
+		next.Generation++
+		return next, nil
+	}
+
+	// Capture host-level auth-dir and proxy-url when CPA hands over full config.yaml.
+	var hostRoot struct {
+		AuthDir  string `yaml:"auth-dir"`
+		ProxyURL string `yaml:"proxy-url"`
+		Plugins  struct {
+			Configs map[string]rawPluginSettings `yaml:"configs"`
+		} `yaml:"plugins"`
+	}
+	if err := yaml.Unmarshal(configYAML, &hostRoot); err != nil {
+		return prev, fmt.Errorf("invalid plugin configuration YAML: %w", err)
+	}
+	if strings.TrimSpace(hostRoot.AuthDir) != "" {
+		next.HostAuthDir = strings.TrimSpace(hostRoot.AuthDir)
+	}
+	if strings.TrimSpace(hostRoot.ProxyURL) != "" {
+		next.HostProxyURL = strings.TrimSpace(hostRoot.ProxyURL)
+	}
+
+	var update rawPluginSettings
+	foundNested := false
+	for _, key := range []string{pluginID, "google_ultra_cpa", "google-ultra"} {
+		if candidate, ok := hostRoot.Plugins.Configs[key]; ok && !candidate.isZero() {
+			update = candidate
+			foundNested = true
+			break
+		}
+	}
+	if !foundNested {
+		var direct rawPluginSettings
+		if err := yaml.Unmarshal(configYAML, &direct); err != nil {
+			return prev, fmt.Errorf("invalid %s configuration YAML: %w", pluginID, err)
+		}
+		if !direct.isZero() {
+			update = direct
+		}
+	}
+
+	if update.EndpointBridge != nil {
+		b := *update.EndpointBridge
+		next.EndpointBridgeDefault = b
+		next.EndpointBridgeExplicit = &b
+	}
+	if update.AutoBootstrapPi != nil {
+		next.AutoBootstrapPi = *update.AutoBootstrapPi
+	}
+	if strings.TrimSpace(update.PiNpmVersion) != "" {
+		next.PiNpmVersion = strings.TrimSpace(update.PiNpmVersion)
+	}
+	if strings.TrimSpace(update.PiPackageDir) != "" {
+		next.PiPackageDir = strings.TrimSpace(update.PiPackageDir)
+	}
+	if strings.TrimSpace(update.PiBinary) != "" {
+		next.PiBinary = strings.TrimSpace(update.PiBinary)
+	}
+	if strings.TrimSpace(update.NodeBinary) != "" {
+		next.NodeBinary = strings.TrimSpace(update.NodeBinary)
+	}
+	if strings.TrimSpace(update.NpmBinary) != "" {
+		next.NpmBinary = strings.TrimSpace(update.NpmBinary)
+	}
+	if strings.TrimSpace(update.VaultDir) != "" {
+		next.VaultDir = strings.TrimSpace(update.VaultDir)
+	}
+	if strings.TrimSpace(update.PiAuthPath) != "" {
+		next.PiAuthPath = strings.TrimSpace(update.PiAuthPath)
+	}
+	if strings.TrimSpace(update.PiSignedInPath) != "" {
+		next.PiSignedInPath = strings.TrimSpace(update.PiSignedInPath)
+	}
+	if strings.TrimSpace(update.PiModelsStorePath) != "" {
+		next.PiModelsStorePath = strings.TrimSpace(update.PiModelsStorePath)
+	}
+	if len(update.PiSessionGlobs) > 0 {
+		next.PiSessionGlobs = append([]string(nil), update.PiSessionGlobs...)
+	}
+	if update.SyncNativePi != nil {
+		b := *update.SyncNativePi
+		next.SyncNativePi = &b
+	}
+	if update.AutoRotate != nil {
+		b := *update.AutoRotate
+		next.AutoRotate = &b
+	}
+	if strings.TrimSpace(update.MinTokenInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(update.MinTokenInterval))
+		if err != nil || d < 0 {
+			return prev, fmt.Errorf("min_token_interval %q must be a non-negative Go duration", update.MinTokenInterval)
+		}
+		next.MinTokenInterval = d
+	}
+	if strings.TrimSpace(update.MaxTokenInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(update.MaxTokenInterval))
+		if err != nil || d < 0 {
+			return prev, fmt.Errorf("max_token_interval %q must be a non-negative Go duration", update.MaxTokenInterval)
+		}
+		next.MaxTokenInterval = d
+	}
+	if next.MaxTokenInterval > 0 && next.MaxTokenInterval < next.MinTokenInterval {
+		return prev, errors.New("max_token_interval cannot be smaller than min_token_interval")
+	}
+	if next.MaxTokenInterval == 0 && next.MinTokenInterval > 0 {
+		next.MaxTokenInterval = next.MinTokenInterval
+	}
+	if strings.TrimSpace(update.PilotEndDate) != "" {
+		if _, err := time.Parse("2006-01-02", strings.TrimSpace(update.PilotEndDate)); err != nil {
+			return prev, fmt.Errorf("pilot_end_date %q must be YYYY-MM-DD", update.PilotEndDate)
+		}
+		next.PilotEndDate = strings.TrimSpace(update.PilotEndDate)
+	}
+	if strings.TrimSpace(update.LoginBaseURL) != "" {
+		normalized, ok := normalizeOriginURL(update.LoginBaseURL)
+		if !ok {
+			return prev, fmt.Errorf("login_base_url %q must be an http:// or https:// origin", update.LoginBaseURL)
+		}
+		next.LoginBaseURL = normalized
+	}
+	if strings.TrimSpace(update.ProxyURL) != "" {
+		parsed, err := url.Parse(strings.TrimSpace(update.ProxyURL))
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5" && parsed.Scheme != "socks5h") {
+			return prev, fmt.Errorf("proxy_url %q must be a valid http/https/socks5 proxy URL", update.ProxyURL)
+		}
+		next.ProxyURL = strings.TrimSpace(update.ProxyURL)
+	}
+	if strings.TrimSpace(update.QuotaEndpointOverride) != "" {
+		next.QuotaEndpointOverride = strings.TrimSpace(update.QuotaEndpointOverride)
+	}
+	if strings.TrimSpace(update.InteractionsBaseURLOverride) != "" {
+		next.InteractionsBaseURLOverride = strings.TrimSpace(update.InteractionsBaseURLOverride)
+	}
+
+	next.Generation++
+	return next, nil
+}
+
+func normalizeOriginURL(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", true
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return "", false
+	}
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	return parsed.Scheme + "://" + parsed.Host, true
+}
+
+func pluginConfigFields() []pluginapi.ConfigField {
+	return []pluginapi.ConfigField{
+		{
+			Name:        "endpoint_bridge",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Description: "Enable Mode B (/v1/models, /v1/chat/completions, /v1/responses, /v1/messages via the official Pi runtime sidecar). Set false for Mode A (Native Pi Control Plane only).",
+		},
+		{
+			Name:        "auto_bootstrap_pi",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Description: "Automatically bootstrap @earendil-works/pi-coding-agent from npm into an isolated 0700 directory when Pi is not installed.",
+		},
+		{
+			Name:        "pi_npm_version",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Exact npm version of @earendil-works/pi-coding-agent installed by 1-click bootstrap (default: 1.10.0).",
+		},
+		{
+			Name:        "pi_package_dir",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Optional path to an installed @earendil-works/pi-coding-agent package root.",
+		},
+		{
+			Name:        "pi_auth_path",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Optional path to native Pi auth.json for symlink- and proper-lockfile-safe account switching.",
+		},
+		{
+			Name:        "sync_native_pi",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Description: "Synchronize the selected account into native Pi auth.json, signed-in.json, and models-store.json.",
+		},
+		{
+			Name:        "auto_rotate",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Description: "Automatically switch native Pi auth.json to the healthiest standby account on 0% quota, 429 cooldown, or 7-day re-auth expiry.",
+		},
+		{
+			Name:        "min_token_interval",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Minimum per-account spacing between Mode B requests (for example 250ms).",
+		},
+		{
+			Name:        "max_token_interval",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Maximum jittered per-account spacing between Mode B requests (for example 750ms).",
+		},
+		{
+			Name:        "proxy_url",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Optional outbound HTTP/HTTPS/SOCKS5 proxy URL passed to the official Pi runtime dispatcher.",
+		},
+	}
+}
