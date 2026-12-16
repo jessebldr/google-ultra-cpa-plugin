@@ -442,13 +442,43 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 	if err != nil {
 		return err
 	}
-	if err := w.sendFrame(wireEnvelope{
+	// Atomically check ctx.Err() under writeMu so a context cancelled during json.Marshal
+	// never transmits a request frame across the pipe after Mode B -> Mode A cancellation.
+	if err := w.sendFrameIfContextLive(ctx, wireEnvelope{
 		Type:   "req",
 		ID:     id,
 		Op:     op,
 		Params: rawParams,
 	}); err != nil {
 		return err
+	}
+
+	finishWithResponse := func(res wireEnvelope) error {
+		for {
+			select {
+			case ev := <-pc.events:
+				if !pc.overflowed.Load() && onEvent != nil {
+					onEvent(ev)
+				}
+			default:
+				if pc.overflowed.Load() {
+					return errors.New("pi runtime stream event queue overflowed due to slow downstream consumer")
+				}
+				if !res.OK {
+					msg := strings.TrimSpace(res.Error)
+					if msg == "" {
+						msg = "pi runtime worker call failed"
+					}
+					return errors.New(msg)
+				}
+				if out != nil && len(res.Result) > 0 {
+					if err := json.Unmarshal(res.Result, out); err != nil {
+						return fmt.Errorf("decode worker %s result: %w", op, err)
+					}
+				}
+				return nil
+			}
+		}
 	}
 
 	for {
@@ -458,32 +488,7 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 				onEvent(ev)
 			}
 		case res := <-pc.done:
-			for {
-				select {
-				case ev := <-pc.events:
-					if !pc.overflowed.Load() && onEvent != nil {
-						onEvent(ev)
-					}
-				default:
-					// Sticky overflow rule: NEVER return success after dropping even one provider stream event!
-					if pc.overflowed.Load() {
-						return errors.New("pi runtime stream event queue overflowed due to slow downstream consumer")
-					}
-					if !res.OK {
-						msg := strings.TrimSpace(res.Error)
-						if msg == "" {
-							msg = "pi runtime worker call failed"
-						}
-						return errors.New(msg)
-					}
-					if out != nil && len(res.Result) > 0 {
-						if err := json.Unmarshal(res.Result, out); err != nil {
-							return fmt.Errorf("decode worker %s result: %w", op, err)
-						}
-					}
-					return nil
-				}
-			}
+			return finishWithResponse(res)
 		case <-ctx.Done():
 			if op == "stream_chat" && pc.abortSent.CompareAndSwap(false, true) {
 				rawAbort, _ := json.Marshal(map[string]any{"target_id": id})
@@ -498,16 +503,7 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 		case <-w.doneCh:
 			select {
 			case res := <-pc.done:
-				if pc.overflowed.Load() {
-					return errors.New("pi runtime stream event queue overflowed due to slow downstream consumer")
-				}
-				if res.OK {
-					if out != nil && len(res.Result) > 0 {
-						_ = json.Unmarshal(res.Result, out)
-					}
-					return nil
-				}
-				return errors.New(res.Error)
+				return finishWithResponse(res)
 			default:
 			}
 			w.mu.Lock()
@@ -519,6 +515,15 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 			return errors.New("pi runtime worker terminated unexpectedly")
 		}
 	}
+}
+
+func (w *Worker) sendFrameIfContextLive(ctx context.Context, env wireEnvelope) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return writeFrame(w.stdin, env)
 }
 
 func (w *Worker) sendFrame(env wireEnvelope) error {

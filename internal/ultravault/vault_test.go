@@ -176,3 +176,52 @@ func TestVaultGenerationCASModeToggleSymlinkExternalPiPreserveAndSecretFreeProje
 		t.Fatalf("expected external Charlie credential in Pi auth.json preserved, got ok=%v thumb=%s err=%v", ok, preserved.Thumbprint(), err)
 	}
 }
+
+func TestVaultReloginRollbackInvalidCatalogAndMonotonicCooldown(t *testing.T) {
+	h := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	syncOn := true
+	auth := filepath.Join(h, "auth.json")
+	signed := filepath.Join(h, "signed-in.json")
+	models := filepath.Join(h, "models-store.json")
+
+	v := NewVault(ResolveConfig(Options{
+		VaultDir:          filepath.Join(h, "vault"),
+		PiAuthPath:        auth,
+		PiSignedInPath:    signed,
+		PiModelsStorePath: models,
+		SyncNativePi:      &syncOn,
+		HomeDir:           h,
+	}))
+
+	a, err := v.SaveLogin(SaveLoginInput{Credential: fixtureCred("A", now.Add(time.Hour).UnixMilli(), "")}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt signed-in.json -> re-login must roll back BOTH native auth.json AND vault account A!
+	_ = os.WriteFile(signed, []byte("bad json"), 0o600)
+	if _, err := v.SaveLogin(SaveLoginInput{TargetAccountID: a.ID, Credential: fixtureCred("B", now.Add(time.Hour).UnixMilli(), "")}, now.Add(time.Second)); err == nil {
+		t.Fatal("expected SaveLogin to fail on corrupt signed-in.json")
+	}
+	gotAcc, err := v.GetAccount(a.ID, now)
+	if err != nil || gotAcc.DpopThumbprint != a.DpopThumbprint || gotAcc.GrantGeneration != 1 {
+		t.Fatalf("expected vault account rolled back to original grant A, got %+v err=%v", gotAcc, err)
+	}
+	_ = os.Remove(signed)
+
+	// Corrupt models-store.json -> SaveLogin must return error and roll back!
+	_ = os.WriteFile(models, []byte("bad json"), 0o600)
+	if _, err := v.SaveLogin(SaveLoginInput{Credential: fixtureCred("C", now.Add(time.Hour).UnixMilli(), ""), ModelsCatalog: json.RawMessage(`[]`)}, now.Add(2*time.Second)); err == nil {
+		t.Fatal("expected SaveLogin to fail on corrupt models-store.json")
+	}
+	_ = os.Remove(models)
+
+	// Cooldown monotonicity: a 15s burst 429 must never shorten a 15-day monthly quota park!
+	v.ParkAccount(a.ID, "monthly_quota", now.Add(15*24*time.Hour), now)
+	v.ParkAccount(a.ID, "rate_limit", now.Add(15*time.Second), now)
+	parked, _ := v.GetAccount(a.ID, now)
+	if parked.CooldownUntil < now.Add(24*time.Hour).Unix() || parked.CooldownReason != "monthly_quota" {
+		t.Fatalf("expected 15-day monthly_quota park preserved, got until=%d reason=%s", parked.CooldownUntil, parked.CooldownReason)
+	}
+}

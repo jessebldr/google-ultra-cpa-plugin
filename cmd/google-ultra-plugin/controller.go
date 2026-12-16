@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -65,12 +66,14 @@ type pluginController struct {
 	pacer        *ultraadapter.Pacer
 	telemetry    *ultratelemetry.Collector
 
-	// Generation-bound Mode B execution admission & immediate B->A cancellation.
-	admMu        sync.Mutex
-	bridgeEpoch  uint64
-	bridgeCtx    context.Context
-	bridgeCancel context.CancelFunc
-	quiesced     bool
+	// Generation-bound Mode B execution admission & per-account cancellation.
+	admMu          sync.Mutex
+	bridgeEpoch    uint64
+	bridgeCtx      context.Context
+	bridgeCancel   context.CancelFunc
+	invSeq         uint64
+	accountCancels map[string]map[uint64]context.CancelFunc
+	quiesced       bool
 
 	// Autonomous background auto-rotation monitor.
 	monitorCancel context.CancelFunc
@@ -78,6 +81,7 @@ type pluginController struct {
 
 	// Serialized dirty-generation CPA projection reconciler.
 	reconcileMu          sync.Mutex
+	reconcileWg          sync.WaitGroup
 	reconcileReqGen      atomic.Uint64
 	reconcileDoneGen     atomic.Uint64
 	reconcileWakeRunning atomic.Bool
@@ -111,6 +115,7 @@ func newPluginController() *pluginController {
 		bridgeEpoch:      1,
 		bridgeCtx:        bCtx,
 		bridgeCancel:     bCancel,
+		accountCancels:   make(map[string]map[uint64]context.CancelFunc),
 		quotaCache:       make(map[string]quotaCacheEntry),
 		quotaLastRefresh: make(map[string]time.Time),
 		loginSessions:    make(map[string]*loginSession),
@@ -181,10 +186,9 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 
 	vaultCfg := buildVaultConfig(next)
 	c.vault.Reconfigure(vaultCfg)
-	if next.EndpointBridgeExplicit != nil || next.AutoRotate != nil {
-		if _, err := c.vault.SetRuntimeToggles(next.EndpointBridgeExplicit, next.AutoRotate, clockNow()); err != nil {
-			return err
-		}
+	// Do not create state.json during plugin.register before HostAuthDir is known; only clear stale UI overrides if state.json already exists.
+	if err := c.vault.ClearPersistedConfigOverridesIfPresent(next.EndpointBridgeExplicit != nil, next.AutoRotate != nil); err != nil {
+		return err
 	}
 
 	c.rtMgr.Reconfigure(buildRuntimeOptions(next, vaultCfg))
@@ -197,6 +201,14 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 	bridgeOn := c.vault.EndpointBridgeEnabled()
 	c.rotateBridgeEpoch(bridgeOn, false)
 	c.ensureAutoRotateMonitor()
+
+	// Probe live host AuthDir & ProxyURL asynchronously right after lifecycle apply when loaded inside CPA.
+	if hostAPI.Load() != nil {
+		go func() {
+			defer recoverGoroutine("probe_host_config")
+			c.ProbeHostConfig()
+		}()
+	}
 
 	if next.AutoBootstrapPi && c.bootstrapOnce.CompareAndSwap(false, true) {
 		go func() {
@@ -213,25 +225,22 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 }
 
 // NoteHostConfig records host-supplied AuthDir (for non-overlap validation only — NEVER moving VaultDir!)
-// and HostProxyURL when no explicit plugin proxy_url was configured.
+// and updates HostProxyURL dynamically (including clearing it when the host removes proxy-url).
 func (c *pluginController) NoteHostConfig(host pluginapi.HostConfigSummary) {
 	authDir := strings.TrimSpace(host.AuthDir)
 	proxyURL := strings.TrimSpace(host.ProxyURL)
-	if authDir == "" && proxyURL == "" {
-		return
-	}
+
 	c.cfgMu.Lock()
 	defer c.cfgMu.Unlock()
 
 	cur := c.ConfigSnapshot()
 	changed := false
-	if authDir != "" && cur.HostAuthDir == "" {
-		if err := c.vault.SetHostAuthDir(authDir); err == nil {
-			cur.HostAuthDir = authDir
-			changed = true
-		}
+	if authDir != "" && cur.HostAuthDir != authDir {
+		_ = c.vault.SetHostAuthDir(authDir)
+		cur.HostAuthDir = authDir
+		changed = true
 	}
-	if proxyURL != "" && cur.HostProxyURL == "" {
+	if cur.HostProxyURL != proxyURL {
 		cur.HostProxyURL = proxyURL
 		changed = true
 	}
@@ -242,11 +251,44 @@ func (c *pluginController) NoteHostConfig(host pluginapi.HostConfigSummary) {
 	}
 }
 
-func (c *pluginController) EndpointBridgeEnabled() bool {
+// ProbeHostConfig triggers a zero-write auth.parse callback via host.auth.save so CPA supplies
+// its current HostConfigSummary (AuthDir + ProxyURL) before any vault write or after a host config reload.
+// Because auth.parse returns an intentional sentinel error for host_probe, CPA aborts before os.WriteFile.
+func (c *pluginController) ProbeHostConfig() {
+	if hostAPI.Load() == nil {
+		return
+	}
+	probeName := "." + providerName + "-hostprobe.json"
+	probeDoc, _ := json.Marshal(map[string]any{
+		"type":       providerName,
+		"host_probe": true,
+	})
+	req, _ := json.Marshal(pluginapi.HostAuthSaveRequest{
+		Name: probeName,
+		JSON: probeDoc,
+	})
+	_, _ = hostCall(pluginabi.MethodHostAuthSave, req)
+	if authDir := strings.TrimSpace(c.ConfigSnapshot().HostAuthDir); authDir != "" {
+		_ = os.Remove(filepath.Join(authDir, probeName))
+	}
+}
+
+func (c *pluginController) ValidateStorageSafety() error {
+	if c.ConfigSnapshot().HostAuthDir == "" && hostAPI.Load() != nil {
+		c.ProbeHostConfig()
+	}
+	return c.vault.Config().ValidateNonOverlappingPaths()
+}
+
+func (c *pluginController) isQuiesced() bool {
 	c.admMu.Lock()
-	quiesced := c.quiesced
+	q := c.quiesced
 	c.admMu.Unlock()
-	if quiesced {
+	return q
+}
+
+func (c *pluginController) EndpointBridgeEnabled() bool {
+	if c.isQuiesced() {
 		return false
 	}
 	return c.vault.EndpointBridgeEnabled()
@@ -308,16 +350,48 @@ func (c *pluginController) rotateBridgeEpoch(bridgeOn bool, markQuiesced bool) {
 	}
 }
 
-func (c *pluginController) InvalidateInFlightForAccountChange() {
+func (c *pluginController) AttachAccountInvocation(parent context.Context, accountID string) (context.Context, func()) {
+	acctCtx, cancel := context.WithCancel(parent)
 	c.admMu.Lock()
-	prevCancel := c.bridgeCancel
-	c.bridgeEpoch++
-	bCtx, bCancel := context.WithCancel(context.Background())
-	c.bridgeCtx = bCtx
-	c.bridgeCancel = bCancel
+	c.invSeq++
+	seq := c.invSeq
+	if c.accountCancels[accountID] == nil {
+		c.accountCancels[accountID] = make(map[uint64]context.CancelFunc)
+	}
+	c.accountCancels[accountID][seq] = cancel
 	c.admMu.Unlock()
-	if prevCancel != nil {
-		prevCancel()
+
+	unregister := func() {
+		c.admMu.Lock()
+		if m := c.accountCancels[accountID]; m != nil {
+			delete(m, seq)
+			if len(m) == 0 {
+				delete(c.accountCancels, accountID)
+			}
+		}
+		c.admMu.Unlock()
+		cancel()
+	}
+	return acctCtx, unregister
+}
+
+// CancelAccountInvocations aborts only in-flight invocations bound to accountID without disturbing other accounts.
+func (c *pluginController) CancelAccountInvocations(accountID string) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	c.admMu.Lock()
+	m := c.accountCancels[accountID]
+	delete(c.accountCancels, accountID)
+	cancels := make([]context.CancelFunc, 0, len(m))
+	for _, fn := range m {
+		cancels = append(cancels, fn)
+	}
+	c.admMu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
 	}
 }
 
@@ -335,6 +409,7 @@ func (c *pluginController) EffectiveProxyURL(accountProxy string) string {
 func (c *pluginController) QuiesceAndStop() {
 	c.rotateBridgeEpoch(false, true)
 	c.stopAutoRotateMonitor()
+	c.reconcileWg.Wait()
 
 	c.loginMu.Lock()
 	ids := make([]string, 0, len(c.loginSessions))
@@ -461,18 +536,41 @@ func (c *pluginController) AcquireWorker(ctx context.Context, accountProxy strin
 // ScheduleProjectionReconcile bumps the dirty generation counter and wakes the single serialized reconciler loop.
 func (c *pluginController) ScheduleProjectionReconcile() {
 	c.reconcileReqGen.Add(1)
+	c.spawnReconcileWorker()
+}
+
+func (c *pluginController) spawnReconcileWorker() {
+	if c.isQuiesced() {
+		return
+	}
 	if !c.reconcileWakeRunning.CompareAndSwap(false, true) {
 		return
 	}
+	c.reconcileWg.Add(1)
 	go func() {
+		defer c.reconcileWg.Done()
 		defer recoverGoroutine("reconcile_projections")
-		defer c.reconcileWakeRunning.Store(false)
-		time.Sleep(20 * time.Millisecond)
-		_ = c.ReconcileCPAProjectionsNow()
+		for i := 0; i < 4; i++ {
+			if c.isQuiesced() {
+				c.reconcileWakeRunning.Store(false)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if c.isQuiesced() {
+			c.reconcileWakeRunning.Store(false)
+			return
+		}
+		err := c.ReconcileCPAProjectionsNow()
+		c.reconcileWakeRunning.Store(false)
+		if !c.isQuiesced() && err == nil && c.reconcileDoneGen.Load() < c.reconcileReqGen.Load() {
+			c.spawnReconcileWorker()
+		}
 	}()
 }
 
 // ReconcileCPAProjectionsNow runs serialized projection reconciliation passes until reconcileDoneGen catches up with reconcileReqGen.
+// Failed passes are NEVER marked complete so overlapping and subsequent callers observe and retry the failure.
 func (c *pluginController) ReconcileCPAProjectionsNow() error {
 	if hostAPI.Load() == nil && hostCallOverride == nil {
 		return nil
@@ -482,23 +580,25 @@ func (c *pluginController) ReconcileCPAProjectionsNow() error {
 	c.reconcileMu.Lock()
 	defer c.reconcileMu.Unlock()
 
-	var lastErr error
 	for {
 		curTarget := max(target, c.reconcileReqGen.Load())
 		if c.reconcileDoneGen.Load() >= curTarget {
-			return lastErr
+			return nil
 		}
 		if err := c.runOneProjectionPass(); err != nil {
-			lastErr = err
+			return err
 		}
 		c.reconcileDoneGen.Store(curTarget)
 		if c.reconcileReqGen.Load() <= curTarget {
-			return lastErr
+			return nil
 		}
 	}
 }
 
 func (c *pluginController) runOneProjectionPass() error {
+	if c.ConfigSnapshot().HostAuthDir == "" && hostAPI.Load() != nil {
+		c.ProbeHostConfig()
+	}
 	now := clockNow()
 
 	// Step 1: Query host.auth.list first and sync any administrative CPA disable/enable change before overwriting projections!
@@ -515,7 +615,9 @@ func (c *pluginController) runOneProjectionPass() error {
 			var got pluginapi.HostAuthGetResponse
 			if callHostJSON(pluginabi.MethodHostAuthGet, getReq, &got) == nil {
 				if doc, suppressed, err := decodeProjectionDoc(got.JSON); err == nil && !suppressed && doc.AccountID != "" {
-					c.vault.SyncHostDisabled(doc.AccountID, doc.ProjectionEpoch, entry.Disabled || doc.Disabled, now)
+					if c.vault.SyncHostDisabled(doc.AccountID, doc.ProjectionEpoch, entry.Disabled || doc.Disabled, now) {
+						c.CancelAccountInvocations(doc.AccountID)
+					}
 				}
 			}
 		}
@@ -685,6 +787,9 @@ func (c *pluginController) ClearQuotaCache(accountID string) {
 // ---- Official Pi Runtime OAuth Login Flow ----
 
 func (c *pluginController) StartLogin(cpaState, targetAccountID, label, note string, activateInPi bool) (loginSession, error) {
+	if err := c.ValidateStorageSafety(); err != nil {
+		return loginSession{}, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -885,6 +990,9 @@ func (c *pluginController) CancelLogin(sessionID string) error {
 }
 
 func (c *pluginController) ImportCredential(targetAccountID, label, note, rawJSON string, activateInPi bool) (ultravault.AccountSummary, error) {
+	if err := c.ValidateStorageSafety(); err != nil {
+		return ultravault.AccountSummary{}, err
+	}
 	var cred ultravault.PiCredential
 	if err := json.Unmarshal([]byte(strings.TrimSpace(rawJSON)), &cred); err != nil {
 		return ultravault.AccountSummary{}, fmt.Errorf("parse Pi google-ai-ultra credential JSON: %w", err)

@@ -512,8 +512,10 @@ func (c *Collector) refreshPiFilesLocked(now time.Time) {
 			tf = &tailedFile{}
 			c.piFiles[path] = tf
 		}
-		if info.Size() == tf.size && info.ModTime().UnixNano() == tf.mtimeNs {
-			continue
+		if info.Size() == tf.size && info.ModTime().UnixNano() == tf.mtimeNs && tf.headLen > 0 {
+			if fileHeadMatches(path, tf.headLen, tf.headHash) {
+				continue
+			}
 		}
 		tailPiSessionFile(path, info, tf, cutoffTime.UnixMilli())
 	}
@@ -523,6 +525,17 @@ func (c *Collector) refreshPiFilesLocked(now time.Time) {
 			delete(c.piFiles, existing)
 		}
 	}
+}
+
+func fileHeadMatches(path string, headLen int, want [32]byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, headLen)
+	n, _ := io.ReadFull(f, buf)
+	return n == headLen && sha256.Sum256(buf) == want
 }
 
 func tailPiSessionFile(path string, info os.FileInfo, tf *tailedFile, cutoffMs int64) {

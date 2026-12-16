@@ -36,7 +36,7 @@ jobs:
       - name: Install official Pi runtime for integration tests
         shell: pwsh
         run: |
-          $piRoot = Join-Path $RUNNER_TEMP "pi-test-runtime"
+          $piRoot = Join-Path $env:RUNNER_TEMP "pi-test-runtime"
           New-Item -ItemType Directory -Force -Path $piRoot | Out-Null
           Push-Location $piRoot
           npm init -y | Out-Null

@@ -41,6 +41,9 @@ func TestDetectBunBinaryInstallPromotionAndRollback(t *testing.T) {
 
 	home := t.TempDir()
 	runtimeRoot := filepath.Join(home, "runtime")
+	// Isolate PATH so CI environments with a globally installed `pi` shim do not mask BunBinaryOnly detection.
+	t.Setenv("PATH", "")
+	t.Setenv("ROOM_SEATS", filepath.Join(home, "no-seats"))
 
 	// 1. Simulate a standalone ELF/PE binary without JS modules -> BunBinaryOnly = true.
 	fakeCompiled := filepath.Join(home, "fake-compiled-pi")
@@ -96,5 +99,35 @@ func TestSortPathsBySemverDesc(t *testing.T) {
 	sortPathsBySemverDesc(paths)
 	if !strings.Contains(paths[0], "/1.10.0/") || !strings.Contains(paths[1], "/1.9.1/") {
 		t.Fatalf("expected 1.10.0 before 1.9.1, got %v", paths)
+	}
+}
+
+func TestPostPromotionFailureRollsBackEvenWhenFallbackRuntimeExists(t *testing.T) {
+	nodeBin, _, ok := findNodeBinary("", "")
+	if nodeBin == "" || !ok {
+		t.Skip("Node >= 22.19 not installed in test environment")
+	}
+	h := t.TempDir()
+	rt := filepath.Join(h, "rt")
+	oldPkg := writeFakePiPackage(t, filepath.Join(rt, "current"), false)
+	_ = os.WriteFile(filepath.Join(oldPkg, "sentinel"), []byte("old"), 0o600)
+
+	fallbackPkg := writeFakePiPackage(t, filepath.Join(h, "fallback"), false)
+	fallbackBin := filepath.Join(fallbackPkg, "dist", "cli.js")
+	_ = os.WriteFile(fallbackBin, []byte("#!/usr/bin/env node\n"), 0o755)
+
+	mgr := NewManager(Options{RuntimeRoot: rt, PiBinary: fallbackBin, NodeBinary: nodeBin, HomeDir: h})
+	mgr.NpmRunner = func(_ context.Context, _, dir, _ string, _ []string) error {
+		stage := writeFakePiPackage(t, dir, false)
+		index := filepath.Join(stage, "dist", "index.js")
+		src, _ := os.ReadFile(index)
+		return os.WriteFile(index, []byte("if(import.meta.url.includes('/current/')) throw Error('broken after rename');\n"+string(src)), 0o644)
+	}
+
+	if _, err := mgr.Install(context.Background(), "1.10.0"); err == nil {
+		t.Fatal("expected Install to fail when promoted runtime fails post-promotion probe")
+	}
+	if _, err := os.Stat(filepath.Join(oldPkg, "sentinel")); err != nil {
+		t.Fatalf("expected previous managed runtime restored after post-promotion probe failure: %v", err)
 	}
 }

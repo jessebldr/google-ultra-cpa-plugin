@@ -396,26 +396,37 @@ async function handleRequest(msg) {
     case "stream_chat": {
       if (!piModules) throw new Error("Worker not initialized");
       if (shuttingDown) throw new Error("Worker is shutting down");
-      const rt = await getAccountRuntime(
-        piModules,
-        String(params.account_id),
-        Number(params.grant_generation || 1),
-        params.credential,
-      );
-      const baseModel = rt.getModel("google-ai-ultra", String(params.physical_model_id));
-      if (!baseModel) {
-        throw new Error(`Unknown google-ai-ultra model: ${String(params.physical_model_id)}`);
-      }
-      const model = params.base_url_override
-        ? { ...baseModel, baseUrl: String(params.base_url_override) }
-        : baseModel;
-
       const controller = new AbortController();
       activeStreams.set(id, controller);
 
       let lastStatus = 0;
       let lastHeaders = {};
       try {
+        const rt = await getAccountRuntime(
+          piModules,
+          String(params.account_id),
+          Number(params.grant_generation || 1),
+          params.credential,
+        );
+        if (controller.signal.aborted) {
+          return {
+            http_status: 0,
+            http_headers: {},
+            stop_reason: "aborted",
+            raw_stop_reason: "",
+            error_message: "Request was aborted",
+            response_id: "",
+            usage: null,
+            content: [],
+          };
+        }
+        const baseModel = rt.getModel("google-ai-ultra", String(params.physical_model_id));
+        if (!baseModel) {
+          throw new Error(`Unknown google-ai-ultra model: ${String(params.physical_model_id)}`);
+        }
+        const model = params.base_url_override
+          ? { ...baseModel, baseUrl: String(params.base_url_override) }
+          : baseModel;
         const streamOpts = {
           identity: piModules.getClientIdentity(),
           maxRetries: 0,

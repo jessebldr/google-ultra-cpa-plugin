@@ -177,10 +177,14 @@ func handleActionRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		return marshalJSONResp(st)
 
 	case "set_toggles":
+		if err := ctrl.ValidateStorageSafety(); err != nil {
+			return jsonErrorResponse(http.StatusBadRequest, err.Error())
+		}
 		snap, err := ctrl.vault.SetRuntimeToggles(payload.EndpointBridge, payload.AutoRotate, now)
 		if err != nil {
 			return jsonErrorResponse(http.StatusBadRequest, err.Error())
 		}
+		ctrl.telemetry.SetSessionGlobs(ctrl.vault.Config().PiSessionGlobs)
 		if payload.EndpointBridge != nil {
 			ctrl.rotateBridgeEpoch(*payload.EndpointBridge, false)
 			if err := ctrl.ReconcileCPAProjectionsNow(); err != nil {
@@ -222,6 +226,9 @@ func handleActionRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		return marshalJSONResp(acc)
 
 	case "activate_pi":
+		if err := ctrl.ValidateStorageSafety(); err != nil {
+			return jsonErrorResponse(http.StatusBadRequest, err.Error())
+		}
 		var models []piruntime.CatalogModel
 		if st := ctrl.rtMgr.Detect(context.Background()); st.Ready {
 			models = st.Models
@@ -251,7 +258,7 @@ func handleActionRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 			return jsonErrorResponse(http.StatusBadRequest, err.Error())
 		}
 		if payload.Disabled != nil && *payload.Disabled {
-			ctrl.InvalidateInFlightForAccountChange()
+			ctrl.CancelAccountInvocations(payload.AccountID)
 		}
 		_ = ctrl.ReconcileCPAProjectionsNow()
 		return marshalJSONResp(acc)
@@ -260,7 +267,7 @@ func handleActionRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		if err := ctrl.vault.Delete(payload.AccountID, payload.RemoveActiveFromPi, now); err != nil {
 			return jsonErrorResponse(http.StatusBadRequest, err.Error())
 		}
-		ctrl.InvalidateInFlightForAccountChange()
+		ctrl.CancelAccountInvocations(payload.AccountID)
 		ctrl.thoughtCache.InvalidateAccount(payload.AccountID)
 		ctrl.ClearQuotaCache(payload.AccountID)
 		_ = ctrl.ReconcileCPAProjectionsNow()

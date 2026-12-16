@@ -90,6 +90,9 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 	}
 	ctrl.NoteHostConfig(req.Host)
 
+	if isHostProbeDoc(req.RawJSON) {
+		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
+	}
 	if req.Provider != "" && !strings.EqualFold(strings.TrimSpace(req.Provider), providerName) {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
@@ -108,11 +111,11 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if !suppressed && doc.AccountID != "" && hasExplicitDisabled {
-		ctrl.vault.SyncHostDisabled(doc.AccountID, doc.ProjectionEpoch, doc.Disabled, now)
+		if ctrl.vault.SyncHostDisabled(doc.AccountID, doc.ProjectionEpoch, doc.Disabled, now) {
+			ctrl.CancelAccountInvocations(doc.AccountID)
+		}
 	}
 
-	// Mode A: return Handled=true with zero Auth records so CPA removes any Mode B projections
-	// from its in-memory auth manager and unregisters all models!
 	if !ctrl.EndpointBridgeEnabled() || suppressed || strings.TrimSpace(doc.AccountID) == "" {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
 	}
@@ -120,6 +123,10 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 	acc, err := ctrl.vault.GetAccount(doc.AccountID, now)
 	if err != nil || acc == nil {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
+	}
+	// If an older or un-epoched projection was restored on disk and disagrees with the vault, rewrite it asynchronously!
+	if doc.Disabled != acc.Disabled || doc.ProjectionEpoch == 0 {
+		ctrl.ScheduleProjectionReconcile()
 	}
 
 	doc.GrantGeneration = acc.GrantGeneration
@@ -292,11 +299,13 @@ func handleLoginPoll(raw []byte) ([]byte, error) {
 		if !acc.AccessExpiresAt.IsZero() {
 			expStr = acc.AccessExpiresAt.Format(time.RFC3339)
 		}
+		plan, _ := ctrl.vault.PlanProjections(clockNow())
 		doc := ultravault.CPAProjectionDocument{
 			Type:            providerName,
 			AuthKind:        authKindOAuth,
 			AccountID:       acc.ID,
 			GrantGeneration: acc.GrantGeneration,
+			ProjectionEpoch: plan.ProjectionEpoch,
 			Label:           acc.Label,
 			Note:            acc.Note,
 			Email:           acc.Email,
@@ -490,6 +499,9 @@ func prepareBridgeInvocation(ctx context.Context, bridgeEpoch uint64, req plugin
 	if !ctrl.BridgeEpochMatches(bridgeEpoch) {
 		return preparedInvocation{}, requireEndpointBridgeEnabledErr()
 	}
+	if err := ctrl.ValidateStorageSafety(); err != nil {
+		return preparedInvocation{}, pluginStatusError{status: http.StatusBadRequest, message: err.Error()}
+	}
 	doc, suppressed, err := decodeProjectionDoc(req.StorageJSON)
 	if err != nil || suppressed || strings.TrimSpace(doc.AccountID) == "" {
 		return preparedInvocation{}, pluginStatusError{
@@ -552,9 +564,17 @@ func runPreparedBridgeInvocation(
 	if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
 		return nil, pibridge.StreamChatResult{}, requireEndpointBridgeEnabledErr()
 	}
-	if err := ctrl.pacer.WaitTurn(ctx, prep.accountID); err != nil {
+	acctCtx, detachAcct := ctrl.AttachAccountInvocation(ctx, prep.accountID)
+	defer detachAcct()
+
+	if err := ctrl.pacer.WaitTurn(acctCtx, prep.accountID); err != nil {
 		if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
 			return nil, pibridge.StreamChatResult{}, requireEndpointBridgeEnabledErr()
+		}
+		if latest, lErr := ctrl.vault.GetAccount(prep.accountID, clockNow()); lErr != nil {
+			return nil, pibridge.StreamChatResult{}, pluginStatusError{status: http.StatusUnauthorized, message: lErr.Error()}
+		} else if dErr := checkAccountDispatchable(latest, clockNow()); dErr != nil {
+			return nil, pibridge.StreamChatResult{}, dErr
 		}
 		return nil, pibridge.StreamChatResult{}, err
 	}
@@ -583,7 +603,7 @@ func runPreparedBridgeInvocation(
 	var lastHTTP pibridge.HTTPResponseEvent
 	var emitFailure error
 
-	streamCtx, cancel := context.WithCancel(ctx)
+	streamCtx, cancel := context.WithCancel(acctCtx)
 	defer cancel()
 
 	res, callErr := prep.worker.StreamChat(streamCtx, pibridge.StreamChatInput{
@@ -619,6 +639,11 @@ func runPreparedBridgeInvocation(
 	if callErr != nil || res.StopReason == "error" || res.StopReason == "aborted" {
 		if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
 			return asm, res, requireEndpointBridgeEnabledErr()
+		}
+		if latest, lErr := ctrl.vault.GetAccount(prep.accountID, now); lErr != nil {
+			return asm, res, pluginStatusError{status: http.StatusUnauthorized, message: lErr.Error()}
+		} else if dErr := checkAccountDispatchable(latest, now); dErr != nil {
+			return asm, res, dErr
 		}
 		if ctx.Err() != nil {
 			return asm, res, ctx.Err()
@@ -764,6 +789,17 @@ func handleQuotaReset() ([]byte, error) {
 }
 
 // ---- Projection Helpers ----
+
+func isHostProbeDoc(raw []byte) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	var probe struct {
+		Type      string `json:"type"`
+		HostProbe bool   `json:"host_probe"`
+	}
+	return json.Unmarshal(raw, &probe) == nil && probe.HostProbe && strings.EqualFold(strings.TrimSpace(probe.Type), providerName)
+}
 
 func looksLikeOurProjection(raw []byte) bool {
 	if len(bytes.TrimSpace(raw)) == 0 {

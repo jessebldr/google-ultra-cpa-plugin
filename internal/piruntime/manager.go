@@ -306,18 +306,28 @@ func (m *Manager) Install(ctx context.Context, versionOverride string) (Status, 
 	m.lastProbe = cachedProbe{}
 	m.mu.Unlock()
 
-	finalStatus := m.Detect(ctx)
-	if !finalStatus.Ready || filepath.Clean(finalStatus.PackageDir) != filepath.Clean(filepath.Join(currentDir, "node_modules", "@earendil-works", "pi-coding-agent")) {
-		if !finalStatus.Ready {
-			_ = os.RemoveAll(currentDir)
-			if hadCurrent {
-				_ = os.Rename(previousDir, currentDir)
-			}
-			m.mu.Lock()
-			m.lastProbe = cachedProbe{}
-			m.mu.Unlock()
-			return m.Detect(ctx), errors.New(finalStatus.Diagnostic)
+	expectedPromotedPkg := filepath.Clean(filepath.Join(currentDir, "node_modules", "@earendil-works", "pi-coding-agent"))
+	if _, _, postErr := probePiPackage(ctx, nodePath, expectedPromotedPkg); postErr != nil {
+		_ = os.RemoveAll(currentDir)
+		if hadCurrent {
+			_ = os.Rename(previousDir, currentDir)
 		}
+		m.mu.Lock()
+		m.lastProbe = cachedProbe{}
+		m.mu.Unlock()
+		return m.Detect(ctx), fmt.Errorf("promoted Pi runtime failed post-install probe: %w", postErr)
+	}
+
+	finalStatus := m.Detect(ctx)
+	if !finalStatus.Ready {
+		_ = os.RemoveAll(currentDir)
+		if hadCurrent {
+			_ = os.Rename(previousDir, currentDir)
+		}
+		m.mu.Lock()
+		m.lastProbe = cachedProbe{}
+		m.mu.Unlock()
+		return m.Detect(ctx), errors.New(finalStatus.Diagnostic)
 	}
 	return finalStatus, nil
 }

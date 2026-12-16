@@ -60,4 +60,17 @@ func TestConservativeQuotaParsingAndIncrementalPiPlusBridgeTelemetry(t *testing.
 	if w1m.Requests != 2 || w1m.PiDirectCalls != 1 || w1m.BridgeCalls != 1 || w1m.ThoughtTokens != 25 || w1m.OutputTokens != 120 {
 		t.Fatalf("unexpected merged 1m telemetry: %+v", w1m)
 	}
+
+	// 3. In-place session rewrite with identical byte size and identical mtime must still re-read via header hash!
+	rewriteFile := filepath.Join(sessDir, "rewrite.jsonl")
+	col2 := NewCollector([]string{rewriteFile})
+	for _, tok := range []int64{11, 22} {
+		line := fmt.Sprintf(`{"type":"message","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-carbon","timestamp":%d,"usage":{"input":%d}}}`+"\n", now.UnixMilli(), tok)
+		_ = os.WriteFile(rewriteFile, []byte(line), 0o600)
+		_ = os.Chtimes(rewriteFile, now, now)
+		got := col2.Collect(ultravault.Snapshot{}, now).Fleet["1m"].InputTokens
+		if got != tok {
+			t.Fatalf("expected in-place rewrite with preserved size/mtime to record %d, got %d", tok, got)
+		}
+	}
 }

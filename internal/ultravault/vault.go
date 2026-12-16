@@ -127,7 +127,7 @@ func ResolveConfig(opts Options) Config {
 			globs = append(globs, expanded)
 		}
 	}
-	if len(globs) == 0 && syncPi {
+	if len(globs) == 0 {
 		if seatsRoot != "" {
 			if info, err := os.Stat(seatsRoot); err == nil && info.IsDir() {
 				globs = append(globs, filepath.Join(seatsRoot, "pi_*", "sessions", "**", "*.jsonl"))
@@ -163,19 +163,50 @@ func ResolveConfig(opts Options) Config {
 	}
 }
 
-// ValidateNonOverlappingPaths rejects configurations where VaultDir or PiAuthPath lives inside CPA's auth-dir.
+// ValidateNonOverlappingPaths rejects configurations where VaultDir or native Pi files overlap CPA's auth-dir,
+// resolving symlinks on any existing ancestor directories so symlinked paths inside auth-dir cannot bypass the check.
 func (c Config) ValidateNonOverlappingPaths() error {
 	if c.HostAuthDir == "" {
 		return nil
 	}
-	hostClean := absClean(c.HostAuthDir)
-	if c.VaultDir != "" && pathsOverlap(hostClean, absClean(c.VaultDir)) {
+	hostClean := canonicalPathWithExistingAncestors(c.HostAuthDir)
+	if c.VaultDir != "" && pathsOverlap(hostClean, canonicalPathWithExistingAncestors(c.VaultDir)) {
 		return fmt.Errorf("vault_dir %q must not overlap CLIProxyAPI auth-dir %q", c.VaultDir, c.HostAuthDir)
 	}
-	if c.PiAuthPath != "" && isSubpath(hostClean, absClean(c.PiAuthPath)) {
-		return fmt.Errorf("pi_auth_path %q must not reside inside CLIProxyAPI auth-dir %q", c.PiAuthPath, c.HostAuthDir)
+	for _, p := range []struct{ name, val string }{
+		{"pi_auth_path", c.PiAuthPath},
+		{"pi_signed_in_path", c.PiSignedInPath},
+		{"pi_models_store_path", c.PiModelsStorePath},
+	} {
+		if p.val != "" && isSubpath(hostClean, canonicalPathWithExistingAncestors(p.val)) {
+			return fmt.Errorf("%s %q must not reside inside CLIProxyAPI auth-dir %q", p.name, p.val, c.HostAuthDir)
+		}
 	}
 	return nil
+}
+
+func canonicalPathWithExistingAncestors(raw string) string {
+	clean := absClean(raw)
+	if clean == "" {
+		return ""
+	}
+	cur := clean
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return filepath.Clean(out)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func (c Config) PilotEndTime() time.Time {
@@ -399,13 +430,35 @@ func (v *Vault) SetHostAuthDir(hostAuthDir string) error {
 	if strings.TrimSpace(hostAuthDir) == "" {
 		return nil
 	}
-	next := v.cfg
-	next.HostAuthDir = absClean(hostAuthDir)
-	if err := next.ValidateNonOverlappingPaths(); err != nil {
+	// Always store HostAuthDir so subsequent SaveLogin/ActivateInPi/PlanProjections calls fail closed on overlap!
+	v.cfg.HostAuthDir = absClean(hostAuthDir)
+	return v.cfg.ValidateNonOverlappingPaths()
+}
+
+func (v *Vault) ClearPersistedConfigOverridesIfPresent(clearBridge, clearAutoRotate bool) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, err := os.Stat(v.statePathLocked()); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	v.cfg = next
-	return nil
+	st := v.loadStateLocked()
+	changed := false
+	if clearBridge && (st.EndpointBridge != nil || st.LastProjectedBridge != nil) {
+		st.EndpointBridge = nil
+		st.ProjectionEpoch++
+		changed = true
+	}
+	if clearAutoRotate && st.AutoRotate != nil {
+		st.AutoRotate = nil
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return v.writeStateLocked(st)
 }
 
 func (v *Vault) EndpointBridgeEnabled() bool {
@@ -419,6 +472,9 @@ func (v *Vault) SetRuntimeToggles(endpointBridge *bool, autoRotate *bool, now ti
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return Snapshot{}, err
+	}
 	accounts, st, err := v.reconcileLocked(now)
 	if err != nil {
 		return Snapshot{}, err
@@ -472,32 +528,36 @@ func (v *Vault) GetAccount(accountID string, now time.Time) (*Account, error) {
 }
 
 // SyncHostDisabled persists administrative disable/enable toggles made through CPA's /auth-files/status API
-// when the incoming projection matches the current ProjectionEpoch.
-func (v *Vault) SyncHostDisabled(accountID string, projectionEpoch uint64, hostDisabled bool, now time.Time) {
+// ONLY when the incoming projection matches the current ProjectionEpoch (rejecting legacy epoch=0 or stale files).
+// Returns true if the account transitioned from enabled to disabled.
+func (v *Vault) SyncHostDisabled(accountID string, projectionEpoch uint64, hostDisabled bool, now time.Time) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
-		return
+		return false
 	}
 	st := v.loadStateLocked()
-	if projectionEpoch > 0 && st.ProjectionEpoch > 0 && projectionEpoch < st.ProjectionEpoch {
-		return
+	if st.ProjectionEpoch > 0 && projectionEpoch < st.ProjectionEpoch {
+		return false
 	}
 	accounts, err := v.loadAccountsLocked()
 	if err != nil {
-		return
+		return false
 	}
 	for i := range accounts {
 		if accounts[i].ID == accountID {
 			if accounts[i].Disabled != hostDisabled {
+				wasEnabled := !accounts[i].Disabled
 				accounts[i].Disabled = hostDisabled
 				accounts[i].UpdatedAt = now.UTC().Unix()
 				_ = v.writeAccountLocked(accounts[i])
+				return wasEnabled && hostDisabled
 			}
-			return
+			return false
 		}
 	}
+	return false
 }
 
 // CommitRefreshCAS atomically persists a token refresh produced by Pi's ModelRuntime ONLY when
@@ -593,8 +653,12 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 	}
 
 	var saved Account
+	var prevAcc Account
+	hadPrevAcc := false
 	supersededThumb := ""
 	if targetIdx >= 0 {
+		prevAcc = accounts[targetIdx]
+		hadPrevAcc = true
 		saved = accounts[targetIdx]
 		supersededThumb = saved.DpopThumbprint
 		saved.GrantGeneration++
@@ -643,6 +707,13 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 	if err := v.writeAccountLocked(saved); err != nil {
 		return AccountSummary{}, err
 	}
+	rollbackAccount := func() {
+		if hadPrevAcc {
+			_ = v.writeAccountLocked(prevAcc)
+		} else {
+			_ = os.Remove(filepath.Join(v.accountsDirLocked(), saved.ID+".json"))
+		}
+	}
 
 	syncEnabled := v.syncPiActiveLocked(st)
 	explicitSyncOff := v.cfg.SyncNativePiExplicit != nil && !*v.cfg.SyncNativePiExplicit
@@ -657,13 +728,18 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 
 	if shouldSyncPi {
 		if err := v.projectToNativePiLocked(&st, saved, supersededThumb, input.ModelsCatalog, "login", now); err != nil {
+			rollbackAccount()
 			return AccountSummary{}, err
 		}
 	} else {
 		if len(bytes.TrimSpace(input.ModelsCatalog)) > 0 && syncEnabled && v.cfg.PiModelsStorePath != "" {
-			_ = writePiModelsCatalog(v.cfg.PiModelsStorePath, input.ModelsCatalog)
+			if err := writePiModelsCatalog(v.cfg.PiModelsStorePath, input.ModelsCatalog); err != nil {
+				rollbackAccount()
+				return AccountSummary{}, err
+			}
 		}
 		if err := v.writeStateLocked(st); err != nil {
+			rollbackAccount()
 			return AccountSummary{}, err
 		}
 	}
@@ -842,10 +918,12 @@ func (v *Vault) ParkAccount(accountID string, reason string, until time.Time, no
 	if err != nil {
 		return
 	}
+	untilUnix := until.UTC().Unix()
 	for i := range accounts {
 		if accounts[i].ID == accountID {
-			if until.After(now) {
-				accounts[i].CooldownUntil = until.UTC().Unix()
+			// Never shorten an already-longer cooldown (e.g. a concurrent burst 429 finishing after a monthly park).
+			if until.After(now) && untilUnix > accounts[i].CooldownUntil {
+				accounts[i].CooldownUntil = untilUnix
 				accounts[i].CooldownReason = reason
 				accounts[i].UpdatedAt = now.UTC().Unix()
 				_ = v.writeAccountLocked(accounts[i])
@@ -917,7 +995,7 @@ func (v *Vault) EvaluateAutoRotate(signals map[string]RotationSignal, modelsCata
 	if trigger == "" {
 		return "", "", nil
 	}
-	if coolUntil > now.Unix() {
+	if coolUntil > now.Unix() && coolUntil > active.CooldownUntil {
 		active.CooldownUntil = coolUntil
 		active.CooldownReason = trigger
 		active.UpdatedAt = now.Unix()
@@ -1144,11 +1222,6 @@ func (v *Vault) statePathLocked() string {
 }
 
 func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
-	if v.cfg.VaultDir != "" {
-		if err := os.MkdirAll(v.accountsDirLocked(), 0o700); err != nil {
-			return nil, State{}, err
-		}
-	}
 	accounts, err := v.loadAccountsLocked()
 	if err != nil {
 		return nil, State{}, err
@@ -1321,12 +1394,35 @@ func (v *Vault) projectToNativePiLocked(st *State, target Account, supersededThu
 			}
 		}
 
+		var prevSignedBytes []byte
+		hadPrevSigned := false
+		if v.cfg.PiSignedInPath != "" {
+			if b, rErr := os.ReadFile(v.cfg.PiSignedInPath); rErr == nil {
+				prevSignedBytes = b
+				hadPrevSigned = true
+			}
+		}
+
+		restoreAuthAndSigned := func() {
+			if hadPrevAuth {
+				_ = AtomicWritePrivate(resolved, prevAuthBytes)
+			} else {
+				_ = os.Remove(resolved)
+			}
+			if v.cfg.PiSignedInPath != "" {
+				if hadPrevSigned {
+					_ = AtomicWritePrivate(v.cfg.PiSignedInPath, prevSignedBytes)
+				} else {
+					_ = os.Remove(v.cfg.PiSignedInPath)
+				}
+			}
+		}
+
 		if err := writePiAuthCredential(resolved, target.Credential); err != nil {
 			return err
 		}
 		if v.cfg.PiSignedInPath != "" {
 			if err := writePiSignedInTimestamp(v.cfg.PiSignedInPath, signedAt); err != nil {
-				// Roll back auth.json so auth.json and signed-in.json cannot diverge!
 				if hadPrevAuth {
 					_ = AtomicWritePrivate(resolved, prevAuthBytes)
 				} else {
@@ -1336,7 +1432,10 @@ func (v *Vault) projectToNativePiLocked(st *State, target Account, supersededThu
 			}
 		}
 		if len(bytes.TrimSpace(modelsCatalog)) > 0 && v.cfg.PiModelsStorePath != "" {
-			_ = writePiModelsCatalog(v.cfg.PiModelsStorePath, modelsCatalog)
+			if err := writePiModelsCatalog(v.cfg.PiModelsStorePath, modelsCatalog); err != nil {
+				restoreAuthAndSigned()
+				return err
+			}
 		}
 		return nil
 	})

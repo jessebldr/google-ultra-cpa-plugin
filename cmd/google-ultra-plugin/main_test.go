@@ -4,13 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -354,6 +358,116 @@ plugins:
 	handleMethodFunc = origHandler
 	if panicErr == nil || toEnvelopeError(panicErr).HTTPStatus != http.StatusInternalServerError {
 		t.Fatalf("expected recovered 500 error from panic, got %v", panicErr)
+	}
+}
+
+func TestControllerProxyReloadFailedReconcileStaleEpochOverlapAndGlobs(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("ROOM_SEATS", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+
+	ctrl = newPluginController()
+	defer func() {
+		ctrl.QuiesceAndStop()
+		hostCallOverride = nil
+	}()
+
+	// 1. Dynamic host proxy changes and removal take effect cleanly.
+	for _, wantProxy := range []string{"http://127.0.0.1:3011", "http://127.0.0.1:3012", ""} {
+		if err := ctrl.ApplyConfig([]byte("enabled: true\n")); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.NoteHostConfig(pluginapi.HostConfigSummary{AuthDir: filepath.Join(h, "auths"), ProxyURL: wantProxy})
+		if got := ctrl.EffectiveProxyURL(""); got != wantProxy {
+			t.Fatalf("expected EffectiveProxyURL=%q, got %q", wantProxy, got)
+		}
+	}
+
+	// 2. Overlapping vault_dir (direct or symlinked) inside CPA auth-dir is rejected!
+	authsDir := filepath.Join(h, "auths")
+	_ = os.MkdirAll(authsDir, 0o700)
+	ctrl.NoteHostConfig(pluginapi.HostConfigSummary{AuthDir: authsDir})
+	if err := ctrl.ApplyConfig([]byte(fmt.Sprintf("vault_dir: %q\n", filepath.Join(authsDir, "private")))); err == nil {
+		t.Fatal("expected vault_dir inside auth-dir to be rejected")
+	}
+	if runtime.GOOS != "windows" {
+		slink := filepath.Join(h, "slink-auths")
+		if os.Symlink(authsDir, slink) == nil {
+			if err := ctrl.ApplyConfig([]byte(fmt.Sprintf("vault_dir: %q\n", filepath.Join(slink, "private")))); err == nil {
+				t.Fatal("expected symlinked vault_dir inside auth-dir to be rejected")
+			}
+		}
+	}
+
+	// 3. UI B -> A toggle preserves default Pi session globs for autonomous rotation telemetry!
+	cfgClean := fmt.Sprintf("vault_dir: %q\npi_auth_path: %q\nendpoint_bridge: true\n", filepath.Join(h, "vault"), filepath.Join(h, "pi", "auth.json"))
+	if err := ctrl.ApplyConfig([]byte(cfgClean)); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = callHandler(pluginabi.MethodManagementHandle, mustJSON(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementBasePath + actionRoutePath,
+		Body:   []byte(`{"action":"set_toggles","endpoint_bridge":false}`),
+	}))
+	snapA, _ := ctrl.vault.Snapshot(time.Now().UTC())
+	if !snapA.SyncNativePi || len(ctrl.vault.Config().PiSessionGlobs) == 0 {
+		t.Fatalf("expected SyncNativePi=true with non-empty PiSessionGlobs after UI B->A, got sync=%v globs=%v", snapA.SyncNativePi, ctrl.vault.Config().PiSessionGlobs)
+	}
+
+	// 4. Stale/legacy projection without projection_epoch cannot resurrect a disabled account.
+	_, _ = callHandler(pluginabi.MethodManagementHandle, mustJSON(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementBasePath + actionRoutePath,
+		Body:   []byte(`{"action":"set_toggles","endpoint_bridge":true}`),
+	}))
+	acc, err := ctrl.ImportCredential("", "Alpha", "", string(mustJSON(testCred("alpha", time.Now().Add(time.Hour)))), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _ := ctrl.vault.PlanProjections(time.Now().UTC())
+	var legacyDoc map[string]any
+	_ = json.Unmarshal(mustJSON(plan.ActiveDocs[0]), &legacyDoc)
+	delete(legacyDoc, "projection_epoch")
+	legacyDoc["disabled"] = false
+
+	_, _ = callHandler(pluginabi.MethodManagementHandle, mustJSON(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementBasePath + actionRoutePath,
+		Body:   mustJSON(map[string]any{"action": "update_meta", "account_id": acc.ID, "disabled": true}),
+	}))
+	_, _ = handleParseAuth(mustJSON(pluginapi.AuthParseRequest{FileName: acc.ProjectionFile, RawJSON: mustJSON(legacyDoc)}))
+	afterLegacy, _ := ctrl.vault.GetAccount(acc.ID, time.Now().UTC())
+	if !afterLegacy.Disabled {
+		t.Fatal("legacy projection without projection_epoch resurrected disabled account")
+	}
+
+	// 5. Failed reconciliation passes never advance reconcileDoneGen so concurrent callers observe the failure.
+	var saveAttempts atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	hostCallOverride = func(method string, _ []byte) ([]byte, error) {
+		if method == pluginabi.MethodHostAuthSave {
+			if saveAttempts.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return nil, errors.New("simulated save failure")
+		}
+		return okEnvelope(struct{}{})
+	}
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() { errCh1 <- ctrl.ReconcileCPAProjectionsNow() }()
+	<-entered
+	beforeGen := ctrl.reconcileReqGen.Load()
+	go func() { errCh2 <- ctrl.ReconcileCPAProjectionsNow() }()
+	for ctrl.reconcileReqGen.Load() == beforeGen {
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	if e1, e2 := <-errCh1, <-errCh2; e1 == nil || e2 == nil {
+		t.Fatalf("expected both concurrent failed reconciliations to report error, got e1=%v e2=%v", e1, e2)
 	}
 }
 
