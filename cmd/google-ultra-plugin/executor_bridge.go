@@ -102,22 +102,23 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
 
-	// Mode A: return Handled=true with zero Auth records so CPA removes any existing Mode B projections
-	// from its in-memory auth manager and unregisters all models!
-	if !ctrl.EndpointBridgeEnabled() {
-		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
-	}
-
-	doc, suppressed, err := decodeProjectionDoc(req.RawJSON)
+	now := clockNow()
+	doc, suppressed, hasExplicitDisabled, err := decodeProjectionDocWithFlags(req.RawJSON)
 	if err != nil {
 		return nil, err
 	}
-	if suppressed || strings.TrimSpace(doc.AccountID) == "" {
+	if !suppressed && doc.AccountID != "" && hasExplicitDisabled {
+		ctrl.vault.SyncHostDisabled(doc.AccountID, doc.ProjectionEpoch, doc.Disabled, now)
+	}
+
+	// Mode A: return Handled=true with zero Auth records so CPA removes any Mode B projections
+	// from its in-memory auth manager and unregisters all models!
+	if !ctrl.EndpointBridgeEnabled() || suppressed || strings.TrimSpace(doc.AccountID) == "" {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
 	}
-	acc, err := ctrl.vault.GetAccount(doc.AccountID, clockNow())
+
+	acc, err := ctrl.vault.GetAccount(doc.AccountID, now)
 	if err != nil || acc == nil {
-		// Stale projection for a deleted vault account -> return Handled=true with 0 auths!
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
 	}
 
@@ -140,7 +141,6 @@ func handleModelsForAuth(raw []byte) ([]byte, error) {
 	}
 	ctrl.NoteHostConfig(req.Host)
 
-	// Mode A: return an authoritative, successful empty model list so CPA unregisters all models for this auth.
 	if !ctrl.EndpointBridgeEnabled() {
 		return okEnvelope(pluginapi.ModelResponse{
 			Provider: providerName,
@@ -155,7 +155,8 @@ func handleModelsForAuth(raw []byte) ([]byte, error) {
 			Models:   []pluginapi.ModelInfo{},
 		})
 	}
-	if _, err := ctrl.vault.GetAccount(doc.AccountID, clockNow()); err != nil {
+	acc, err := ctrl.vault.GetAccount(doc.AccountID, clockNow())
+	if err != nil || acc == nil || acc.Disabled {
 		return okEnvelope(pluginapi.ModelResponse{
 			Provider: providerName,
 			Models:   []pluginapi.ModelInfo{},
@@ -184,22 +185,19 @@ func handleRefreshAuth(raw []byte) ([]byte, error) {
 	ctrl.NoteHostConfig(req.Host)
 
 	if !ctrl.EndpointBridgeEnabled() {
-		return nil, pluginStatusError{
-			status:  http.StatusForbidden,
-			message: "Google Ultra endpoint_bridge is disabled (Mode A: Native Pi Control Plane)",
-		}
+		return nil, requireEndpointBridgeEnabledErr()
 	}
 	doc, suppressed, err := decodeProjectionDoc(req.StorageJSON)
 	if err != nil || suppressed || doc.AccountID == "" {
 		return nil, pluginStatusError{status: http.StatusUnauthorized, message: "Google Ultra account projection is inactive"}
 	}
-	acc, err := ctrl.vault.GetAccount(doc.AccountID, clockNow())
+	now := clockNow()
+	acc, err := ctrl.vault.GetAccount(doc.AccountID, now)
 	if err != nil {
 		return nil, pluginStatusError{status: http.StatusUnauthorized, message: err.Error()}
 	}
 
-	// Trigger a lightweight quota/auth check via the warm Pi runtime if access token expires within 10m.
-	if exp := acc.Credential.ExpiresTime(); exp.IsZero() || exp.Before(clockNow().Add(10*time.Minute)) {
+	if exp := acc.Credential.ExpiresTime(); exp.IsZero() || exp.Before(now.Add(10*time.Minute)) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = ctrl.FetchAccountQuota(ctx, acc.ID, true)
 		cancel()
@@ -329,28 +327,39 @@ func handleLoginPoll(raw []byte) ([]byte, error) {
 	}
 }
 
-// ---- Mode B Executor RPC handlers (with independent Mode A HTTP 403 gate) ----
+// ---- Mode B Executor RPC handlers (with independent Mode A HTTP 403 gate & epoch cancellation) ----
+
+func requireEndpointBridgeEnabledErr() error {
+	return pluginStatusError{
+		status:  http.StatusForbidden,
+		message: "Google Ultra endpoint_bridge is disabled (Mode A: Native Pi Control Plane). Enable endpoint_bridge in Google Ultra Usage or config.yaml to serve /v1/* requests.",
+	}
+}
 
 func requireEndpointBridgeEnabled() error {
 	if !ctrl.EndpointBridgeEnabled() {
-		return pluginStatusError{
-			status:  http.StatusForbidden,
-			message: "Google Ultra endpoint_bridge is disabled (Mode A: Native Pi Control Plane). Enable endpoint_bridge in Google Ultra Usage or config.yaml to serve /v1/* requests.",
-		}
+		return requireEndpointBridgeEnabledErr()
 	}
 	return nil
 }
 
 func handleExecute(raw []byte) ([]byte, error) {
-	if err := requireEndpointBridgeEnabled(); err != nil {
+	invCtx, epoch, cancel, err := ctrl.BeginBridgeInvocation(context.Background())
+	if err != nil {
 		return nil, err
 	}
+	defer cancel()
+
 	var req pluginapi.ExecutorRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
 
-	asm, piRes, err := executeThroughPiWorker(context.Background(), req, nil)
+	prep, err := prepareBridgeInvocation(invCtx, epoch, req)
+	if err != nil {
+		return nil, err
+	}
+	asm, piRes, err := runPreparedBridgeInvocation(invCtx, prep, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -362,25 +371,28 @@ func handleExecute(raw []byte) ([]byte, error) {
 }
 
 func handleExecuteStream(raw []byte) ([]byte, error) {
-	if err := requireEndpointBridgeEnabled(); err != nil {
-		return nil, err
-	}
-	var req executorStreamRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	invCtx, epoch, cancel, err := ctrl.BeginBridgeInvocation(context.Background())
+	if err != nil {
 		return nil, err
 	}
 
-	// Validate model, account, and request conversion synchronously BEFORE accepting the stream!
-	prepared, err := prepareBridgeInvocation(context.Background(), req.ExecutorRequest)
+	var req executorStreamRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		cancel()
+		return nil, err
+	}
+
+	prepared, err := prepareBridgeInvocation(invCtx, epoch, req.ExecutorRequest)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
 	headers := http.Header{"Content-Type": []string{"text/event-stream"}}
 	if req.StreamID == "" {
-		// Synchronous fallback for callers without a stream bridge.
+		defer cancel()
 		var chunks []pluginapi.ExecutorStreamChunk
-		asm, _, execErr := runPreparedBridgeInvocation(context.Background(), prepared, func(frame []byte) error {
+		asm, _, execErr := runPreparedBridgeInvocation(invCtx, prepared, func(frame []byte) error {
 			chunks = append(chunks, pluginapi.ExecutorStreamChunk{Payload: frame})
 			return nil
 		})
@@ -391,19 +403,18 @@ func handleExecuteStream(raw []byte) ([]byte, error) {
 		return okEnvelope(synchronousStreamResponse{Headers: headers, Chunks: chunks})
 	}
 
-	go func(streamID string, prep preparedInvocation) {
+	go func(streamID string, prep preparedInvocation, sCtx context.Context, sCancel context.CancelFunc) {
 		defer recoverGoroutine("execute_stream_" + streamID)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		defer sCancel()
 
 		var streamErr error
 		defer func() {
 			streamClose(streamID, streamErr)
 		}()
 
-		asm, _, execErr := runPreparedBridgeInvocation(ctx, prep, func(frame []byte) error {
+		asm, _, execErr := runPreparedBridgeInvocation(sCtx, prep, func(frame []byte) error {
 			if emitErr := streamEmit(streamID, frame); emitErr != nil {
-				cancel()
+				sCancel()
 				return emitErr
 			}
 			return nil
@@ -411,11 +422,13 @@ func handleExecuteStream(raw []byte) ([]byte, error) {
 		if execErr != nil {
 			if !errors.Is(execErr, context.Canceled) {
 				streamErr = execErr
+			} else if !ctrl.EndpointBridgeEnabled() {
+				streamErr = requireEndpointBridgeEnabledErr()
 			}
 			return
 		}
 		_ = streamEmit(streamID, asm.DoneFrame())
-	}(req.StreamID, prepared)
+	}(req.StreamID, prepared, invCtx, cancel)
 
 	return okEnvelope(synchronousStreamResponse{Headers: headers})
 }
@@ -441,14 +454,42 @@ func handleHTTPRequest(_ []byte) ([]byte, error) {
 }
 
 type preparedInvocation struct {
-	account   *ultravault.Account
-	worker    *pibridge.Worker
-	converted ultraadapter.ConvertedPiRequest
-	scope     ultraadapter.CacheScope
-	baseURL   string
+	bridgeEpoch uint64
+	accountID   string
+	account     *ultravault.Account
+	worker      *pibridge.Worker
+	converted   ultraadapter.ConvertedPiRequest
+	scope       ultraadapter.CacheScope
+	baseURL     string
 }
 
-func prepareBridgeInvocation(ctx context.Context, req pluginapi.ExecutorRequest) (preparedInvocation, error) {
+func checkAccountDispatchable(acc *ultravault.Account, now time.Time) error {
+	if acc == nil {
+		return pluginStatusError{status: http.StatusUnauthorized, message: "Google Ultra account was not found"}
+	}
+	if acc.Disabled {
+		return pluginStatusError{status: http.StatusForbidden, message: "Google Ultra account is disabled"}
+	}
+	if acc.CooldownUntil > now.Unix() {
+		retrySecs := max(1, int(acc.CooldownUntil-now.Unix()))
+		reason := acc.CooldownReason
+		if reason == "" {
+			reason = "cooldown"
+		}
+		return pluginStatusError{
+			status:            http.StatusTooManyRequests,
+			message:           fmt.Sprintf("Google Ultra account %q is cooling down (%s)", acc.Label, reason),
+			retryable:         true,
+			retryAfterSeconds: retrySecs,
+		}
+	}
+	return nil
+}
+
+func prepareBridgeInvocation(ctx context.Context, bridgeEpoch uint64, req pluginapi.ExecutorRequest) (preparedInvocation, error) {
+	if !ctrl.BridgeEpochMatches(bridgeEpoch) {
+		return preparedInvocation{}, requireEndpointBridgeEnabledErr()
+	}
 	doc, suppressed, err := decodeProjectionDoc(req.StorageJSON)
 	if err != nil || suppressed || strings.TrimSpace(doc.AccountID) == "" {
 		return preparedInvocation{}, pluginStatusError{
@@ -461,11 +502,11 @@ func prepareBridgeInvocation(ctx context.Context, req pluginapi.ExecutorRequest)
 	if err != nil {
 		return preparedInvocation{}, pluginStatusError{status: http.StatusUnauthorized, message: err.Error()}
 	}
-	if acc.Disabled {
-		return preparedInvocation{}, pluginStatusError{status: http.StatusForbidden, message: "Google Ultra account is disabled"}
+	if err := checkAccountDispatchable(acc, now); err != nil {
+		return preparedInvocation{}, err
 	}
 
-	callerScope := extractCallerScope(req)
+	callerScope := extractTrustedCallerScope(req)
 	scope := ultraadapter.CacheScope{
 		CallerScope:     callerScope,
 		AccountID:       acc.ID,
@@ -482,6 +523,7 @@ func prepareBridgeInvocation(ctx context.Context, req pluginapi.ExecutorRequest)
 	}
 	scope.PhysicalModelID = conv.PhysicalModelID
 	scope.SessionScope = conv.SessionScope
+	scope.TurnPrefixDigest = conv.TurnPrefixDigest
 
 	wk, _, err := ctrl.AcquireWorker(ctx, acc.ProxyURL)
 	if err != nil {
@@ -492,24 +534,14 @@ func prepareBridgeInvocation(ctx context.Context, req pluginapi.ExecutorRequest)
 	}
 
 	return preparedInvocation{
-		account:   acc,
-		worker:    wk,
-		converted: conv,
-		scope:     scope,
-		baseURL:   strings.TrimSpace(ctrl.ConfigSnapshot().InteractionsBaseURLOverride),
+		bridgeEpoch: bridgeEpoch,
+		accountID:   acc.ID,
+		account:     acc,
+		worker:      wk,
+		converted:   conv,
+		scope:       scope,
+		baseURL:     strings.TrimSpace(ctrl.ConfigSnapshot().InteractionsBaseURLOverride),
 	}, nil
-}
-
-func executeThroughPiWorker(
-	ctx context.Context,
-	req pluginapi.ExecutorRequest,
-	onFrame func([]byte) error,
-) (*ultraadapter.StreamAssembler, pibridge.StreamChatResult, error) {
-	prep, err := prepareBridgeInvocation(ctx, req)
-	if err != nil {
-		return nil, pibridge.StreamChatResult{}, err
-	}
-	return runPreparedBridgeInvocation(ctx, prep, onFrame)
 }
 
 func runPreparedBridgeInvocation(
@@ -517,11 +549,34 @@ func runPreparedBridgeInvocation(
 	prep preparedInvocation,
 	onFrame func([]byte) error,
 ) (*ultraadapter.StreamAssembler, pibridge.StreamChatResult, error) {
-	if !ctrl.EndpointBridgeEnabled() {
-		return nil, pibridge.StreamChatResult{}, requireEndpointBridgeEnabled()
+	if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
+		return nil, pibridge.StreamChatResult{}, requireEndpointBridgeEnabledErr()
 	}
-	if err := ctrl.pacer.WaitTurn(ctx, prep.account.ID); err != nil {
+	if err := ctrl.pacer.WaitTurn(ctx, prep.accountID); err != nil {
+		if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
+			return nil, pibridge.StreamChatResult{}, requireEndpointBridgeEnabledErr()
+		}
 		return nil, pibridge.StreamChatResult{}, err
+	}
+
+	// Revalidate mode admission, account existence, disablement, cooldown, and grant generation AFTER pacing!
+	if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
+		return nil, pibridge.StreamChatResult{}, requireEndpointBridgeEnabledErr()
+	}
+	nowBefore := clockNow()
+	freshAcc, accErr := ctrl.vault.GetAccount(prep.accountID, nowBefore)
+	if accErr != nil {
+		return nil, pibridge.StreamChatResult{}, pluginStatusError{status: http.StatusUnauthorized, message: accErr.Error()}
+	}
+	if dispErr := checkAccountDispatchable(freshAcc, nowBefore); dispErr != nil {
+		return nil, pibridge.StreamChatResult{}, dispErr
+	}
+	if freshAcc.GrantGeneration != prep.account.GrantGeneration {
+		return nil, pibridge.StreamChatResult{}, pluginStatusError{
+			status:    http.StatusConflict,
+			message:   "Account grant changed while queued; retry request",
+			retryable: true,
+		}
 	}
 
 	asm := ultraadapter.NewStreamAssembler(prep.converted.PublicModelID)
@@ -532,9 +587,9 @@ func runPreparedBridgeInvocation(
 	defer cancel()
 
 	res, callErr := prep.worker.StreamChat(streamCtx, pibridge.StreamChatInput{
-		AccountID:       prep.account.ID,
-		GrantGeneration: prep.account.GrantGeneration,
-		Credential:      prep.account.Credential,
+		AccountID:       freshAcc.ID,
+		GrantGeneration: freshAcc.GrantGeneration,
+		Credential:      freshAcc.Credential,
 		PhysicalModelID: prep.converted.PhysicalModelID,
 		Context:         prep.converted.Context,
 		Reasoning:       prep.converted.Reasoning,
@@ -562,6 +617,9 @@ func runPreparedBridgeInvocation(
 	now := clockNow()
 
 	if callErr != nil || res.StopReason == "error" || res.StopReason == "aborted" {
+		if !ctrl.BridgeEpochMatches(prep.bridgeEpoch) {
+			return asm, res, requireEndpointBridgeEnabledErr()
+		}
 		if ctx.Err() != nil {
 			return asm, res, ctx.Err()
 		}
@@ -577,11 +635,11 @@ func runPreparedBridgeInvocation(
 		}
 		classified := ultraadapter.ClassifyFailure(status, headers, errMsg, now)
 		if !classified.ParkAccountUntil.IsZero() {
-			ctrl.vault.ParkAccount(prep.account.ID, classified.Kind, classified.ParkAccountUntil, now)
+			ctrl.vault.ParkAccount(freshAcc.ID, classified.Kind, classified.ParkAccountUntil, now)
 		}
 		u := asm.Usage()
 		ctrl.telemetry.RecordBridgeCall(
-			prep.account.ID,
+			freshAcc.ID,
 			prep.converted.PublicModelID,
 			u.InputTokens, u.CachedTokens, u.OutputTokens, u.ThoughtTokens, u.TotalTokens,
 			classified.Kind,
@@ -600,7 +658,7 @@ func runPreparedBridgeInvocation(
 	asm.CommitThoughtSignatures(prep.scope, ctrl.thoughtCache, now)
 	u := asm.Usage()
 	ctrl.telemetry.RecordBridgeCall(
-		prep.account.ID,
+		freshAcc.ID,
 		prep.converted.PublicModelID,
 		u.InputTokens, u.CachedTokens, u.OutputTokens, u.ThoughtTokens, u.TotalTokens,
 		"",
@@ -611,20 +669,18 @@ func runPreparedBridgeInvocation(
 	return asm, res, nil
 }
 
-func extractCallerScope(req pluginapi.ExecutorRequest) string {
-	for _, k := range []string{"caller_scope", "client_key_id", "api_key_hash", "tenant_id"} {
-		if req.Metadata != nil {
-			if s, ok := req.Metadata[k].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
+// extractTrustedCallerScope reads ONLY host-populated ExecutorRequest.Metadata keys — never client HTTP headers
+// and never a shared default string, so replay is automatically disabled when caller identity is unverified.
+func extractTrustedCallerScope(req pluginapi.ExecutorRequest) string {
+	if req.Metadata == nil {
+		return ""
+	}
+	for _, k := range []string{"caller_scope", "client_key_id", "api_key_hash", "api_key", "tenant_id"} {
+		if s, ok := req.Metadata[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
 		}
 	}
-	if req.Headers != nil {
-		if s := strings.TrimSpace(req.Headers.Get("X-Request-Caller-Scope")); s != "" {
-			return s
-		}
-	}
-	return "default_caller"
+	return ""
 }
 
 // ---- QuotaProvider RPC handlers ----
@@ -720,21 +776,27 @@ func looksLikeOurProjection(raw []byte) bool {
 }
 
 func decodeProjectionDoc(raw []byte) (ultravault.CPAProjectionDocument, bool, error) {
+	doc, suppressed, _, err := decodeProjectionDocWithFlags(raw)
+	return doc, suppressed, err
+}
+
+func decodeProjectionDocWithFlags(raw []byte) (ultravault.CPAProjectionDocument, bool, bool, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return ultravault.CPAProjectionDocument{}, false, errors.New("empty Google Ultra projection JSON")
+		return ultravault.CPAProjectionDocument{}, false, false, errors.New("empty Google Ultra projection JSON")
 	}
 	var marker struct {
-		Suppressed bool `json:"suppressed"`
+		Suppressed bool  `json:"suppressed"`
+		Disabled   *bool `json:"disabled"`
 	}
 	_ = json.Unmarshal(raw, &marker)
 	if marker.Suppressed {
-		return ultravault.CPAProjectionDocument{}, true, nil
+		return ultravault.CPAProjectionDocument{}, true, false, nil
 	}
 	var doc ultravault.CPAProjectionDocument
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return ultravault.CPAProjectionDocument{}, false, err
+		return ultravault.CPAProjectionDocument{}, false, false, err
 	}
-	return doc, false, nil
+	return doc, false, marker.Disabled != nil, nil
 }
 
 func buildProjectionAuthData(doc ultravault.CPAProjectionDocument, fileName, existingPath string) pluginapi.AuthData {
@@ -758,6 +820,7 @@ func buildProjectionAuthData(doc ultravault.CPAProjectionDocument, fileName, exi
 		"type":                     providerName,
 		"account_id":               doc.AccountID,
 		"grant_generation":         doc.GrantGeneration,
+		"projection_epoch":         doc.ProjectionEpoch,
 		"dpop_thumbprint":          doc.DpopThumbprint,
 		"refresh_interval_seconds": 1800,
 		attrAuthKind:               authKindOAuth,

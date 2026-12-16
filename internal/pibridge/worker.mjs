@@ -2,16 +2,19 @@
 // Zero OAuth client secrets or provider credentials are embedded in this file;
 // all Google OAuth and model calls execute through the user's installed @earendil-works/pi-coding-agent package.
 
-import * as fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const MAGIC = Buffer.from("GUP1", "ascii");
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
-// Hijack stdout and console.* immediately before importing any external package so stray
-// library logs go to stderr and can never corrupt length-prefixed binary frames on fd 1.
+// Capture the genuine libuv-backed stdout writer BEFORE redirecting process.stdout.write
+// and console.* to stderr so library logs never touch fd 1 while large GUP1 frames
+// stream through libuv's EAGAIN-safe non-blocking queue without partial-write aborts.
+const rawStdout = process.stdout;
+const rawStdoutWrite = rawStdout.write.bind(rawStdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
+
 const logErr = (...args) => {
   try {
     const line = args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
@@ -25,38 +28,61 @@ console.info = logErr;
 console.debug = logErr;
 console.warn = logErr;
 
-let writeQueue = Buffer.alloc(0);
-let writing = false;
-let closed = false;
+const outboundFrames = [];
+let waitingDrain = false;
+let stdoutBroken = false;
+const drainCallbacks = [];
 
-function flushStdout() {
-  if (writing || closed || writeQueue.length === 0) return;
-  writing = true;
-  try {
-    while (writeQueue.length > 0) {
-      const written = fs.writeSync(1, writeQueue, 0, writeQueue.length);
-      if (written <= 0) break;
-      writeQueue = writeQueue.subarray(written);
+rawStdout.on("error", () => {
+  stdoutBroken = true;
+  process.exit(0);
+});
+
+function pumpOutbound() {
+  if (stdoutBroken || waitingDrain) return;
+  while (outboundFrames.length > 0) {
+    const frame = outboundFrames.shift();
+    const ok = rawStdoutWrite(frame);
+    if (!ok) {
+      waitingDrain = true;
+      rawStdout.once("drain", () => {
+        waitingDrain = false;
+        pumpOutbound();
+      });
+      return;
     }
-  } catch {
-    closed = true;
-    process.exit(0);
-  } finally {
-    writing = false;
+  }
+  while (drainCallbacks.length > 0) {
+    const cb = drainCallbacks.shift();
+    try {
+      cb();
+    } catch {
+      // ignore
+    }
   }
 }
 
 function sendFrame(obj) {
-  if (closed) return;
+  if (stdoutBroken) return;
   const payload = Buffer.from(JSON.stringify(obj), "utf8");
   if (payload.length > MAX_FRAME_BYTES) {
     throw new Error(`Outbound frame exceeds ${MAX_FRAME_BYTES} bytes`);
   }
-  const header = Buffer.allocUnsafe(8);
-  MAGIC.copy(header, 0);
-  header.writeUInt32BE(payload.length, 4);
-  writeQueue = writeQueue.length === 0 ? Buffer.concat([header, payload]) : Buffer.concat([writeQueue, header, payload]);
-  flushStdout();
+  const frame = Buffer.allocUnsafe(8 + payload.length);
+  MAGIC.copy(frame, 0);
+  frame.writeUInt32BE(payload.length, 4);
+  payload.copy(frame, 8);
+  outboundFrames.push(frame);
+  pumpOutbound();
+}
+
+function waitStdoutFlushed() {
+  if (stdoutBroken || (outboundFrames.length === 0 && !waitingDrain)) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    drainCallbacks.push(resolve);
+  });
 }
 
 // Host RPC calls initiated by worker -> Go (e.g. transactional cred_commit).
@@ -114,8 +140,13 @@ class TransactionalAccountBackend {
     if (!credObj) return;
     try {
       const parsed = JSON.parse(this.value || "{}")["google-ai-ultra"];
-      if (!parsed || Number(credObj.expires || 0) > Number(parsed.expires || 0) ||
-          (Number(credObj.expires || 0) === Number(parsed.expires || 0) && credObj.dpopNonce && credObj.dpopNonce !== parsed.dpopNonce)) {
+      if (
+        !parsed ||
+        Number(credObj.expires || 0) > Number(parsed.expires || 0) ||
+        (Number(credObj.expires || 0) === Number(parsed.expires || 0) &&
+          credObj.dpopNonce &&
+          credObj.dpopNonce !== parsed.dpopNonce)
+      ) {
         this.value = JSON.stringify({ "google-ai-ultra": credObj });
       }
     } catch {
@@ -157,39 +188,78 @@ class TransactionalAccountBackend {
   }
 }
 
-// Cache of warm ModelRuntime instances keyed by `${accountId}:${grantGeneration}`.
+// Single-flight cache of warm ModelRuntime instances keyed by `${accountId}:${grantGeneration}`.
 const accountRuntimes = new Map();
+const accountRuntimePending = new Map();
+const highestGenerationByAccount = new Map();
 
 async function getAccountRuntime(mods, accountId, grantGeneration, credential) {
-  const key = `${accountId}:${grantGeneration}`;
+  const gen = Number(grantGeneration || 1);
+  const highest = highestGenerationByAccount.get(accountId) || 0;
+  if (highest > gen) {
+    throw new Error(`Stale account grant generation ${gen} (current ${highest})`);
+  }
+  if (gen > highest) {
+    highestGenerationByAccount.set(accountId, gen);
+    // Evict strictly older generations only; never evict equal or newer generations.
+    for (const [k, val] of accountRuntimes.entries()) {
+      if (val.accountId === accountId && val.gen < gen) {
+        accountRuntimes.delete(k);
+        void val.rt.settleCredentialWrites?.().catch(() => {});
+      }
+    }
+  }
+
+  const key = `${accountId}:${gen}`;
   const existing = accountRuntimes.get(key);
   if (existing) {
     existing.backend.seedIfFresher(credential);
     return existing.rt;
   }
 
-  // Evict older generations for the same accountId after settling writes.
-  for (const [k, val] of accountRuntimes.entries()) {
-    if (k.startsWith(`${accountId}:`) && k !== key) {
-      accountRuntimes.delete(k);
-      void val.rt.settleCredentialWrites?.().catch(() => {});
-    }
+  let inflight = accountRuntimePending.get(key);
+  if (!inflight) {
+    const backend = new TransactionalAccountBackend(accountId, gen, credential);
+    const store = mods.AuthStorage.fromStorage(backend);
+    inflight = (async () => {
+      const rt = await mods.ModelRuntime.create({
+        credentials: store,
+        modelsPath: null,
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      });
+      const entry = { accountId, gen, rt, backend };
+      // Only publish if no newer generation superseded us while creating.
+      if ((highestGenerationByAccount.get(accountId) || 0) <= gen) {
+        accountRuntimes.set(key, entry);
+      }
+      return entry;
+    })();
+    accountRuntimePending.set(key, inflight);
+    inflight.finally(() => {
+      accountRuntimePending.delete(key);
+    }).catch(() => {});
   }
 
-  const backend = new TransactionalAccountBackend(accountId, grantGeneration, credential);
-  const store = mods.AuthStorage.fromStorage(backend);
-  const rt = await mods.ModelRuntime.create({
-    credentials: store,
-    modelsPath: null,
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-  });
-  accountRuntimes.set(key, { rt, backend });
-  return rt;
+  const created = await inflight;
+  created.backend.seedIfFresher(credential);
+  return created.rt;
 }
 
 const activeStreams = new Map();
 const activeLogins = new Map();
+let shuttingDown = false;
+
+async function settleAllRuntimes() {
+  const pendingEntries = await Promise.allSettled([...accountRuntimePending.values()]);
+  const allEntries = [...accountRuntimes.values()];
+  for (const p of pendingEntries) {
+    if (p.status === "fulfilled" && p.value?.rt) {
+      allEntries.push(p.value);
+    }
+  }
+  await Promise.allSettled(allEntries.map((entry) => entry.rt.settleCredentialWrites?.()));
+}
 
 async function handleRequest(msg) {
   const { id, op, params = {} } = msg;
@@ -222,6 +292,7 @@ async function handleRequest(msg) {
 
     case "login_start": {
       if (!piModules) throw new Error("Worker not initialized");
+      if (shuttingDown) throw new Error("Worker is shutting down");
       const sessionId = String(params.session_id || id);
       const controller = new AbortController();
       let resolveManual;
@@ -230,7 +301,6 @@ async function handleRequest(msg) {
         resolveManual = res;
         rejectManual = rej;
       });
-      // Prevent unhandledRejection when loopback callback finishes without manual input.
       manualPromise.catch(() => {});
 
       activeLogins.set(sessionId, {
@@ -297,6 +367,7 @@ async function handleRequest(msg) {
 
     case "fetch_quota": {
       if (!piModules) throw new Error("Worker not initialized");
+      if (shuttingDown) throw new Error("Worker is shutting down");
       const rt = await getAccountRuntime(
         piModules,
         String(params.account_id),
@@ -324,6 +395,7 @@ async function handleRequest(msg) {
 
     case "stream_chat": {
       if (!piModules) throw new Error("Worker not initialized");
+      if (shuttingDown) throw new Error("Worker is shutting down");
       const rt = await getAccountRuntime(
         piModules,
         String(params.account_id),
@@ -369,7 +441,11 @@ async function handleRequest(msg) {
         };
         if (params.reasoning) streamOpts.reasoning = String(params.reasoning);
         if (Number(params.max_tokens) > 0) streamOpts.maxTokens = Number(params.max_tokens);
-        if (params.tool_choice === "auto" || params.tool_choice === "none") {
+        if (
+          params.tool_choice === "auto" ||
+          params.tool_choice === "none" ||
+          params.tool_choice === "any"
+        ) {
           streamOpts.toolChoice = params.tool_choice;
         }
 
@@ -407,14 +483,12 @@ async function handleRequest(msg) {
     }
 
     case "shutdown": {
+      shuttingDown = true;
       for (const ctrl of activeStreams.values()) ctrl.abort();
       activeStreams.clear();
       for (const entry of activeLogins.values()) entry.abort();
       activeLogins.clear();
-      await Promise.allSettled(
-        [...accountRuntimes.values()].map((entry) => entry.rt.settleCredentialWrites?.()),
-      );
-      setImmediate(() => process.exit(0));
+      await settleAllRuntimes();
       return { ok: true };
     }
 
@@ -448,6 +522,10 @@ function dispatchIncomingFrame(buf) {
       try {
         const result = await handleRequest(msg);
         sendFrame({ type: "res", id: msg.id, ok: true, result });
+        if (msg.op === "shutdown") {
+          await waitStdoutFlushed();
+          process.exit(0);
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         sendFrame({ type: "res", id: msg.id, ok: false, error: message });
@@ -456,7 +534,7 @@ function dispatchIncomingFrame(buf) {
   }
 }
 
-// Binary frame reader on stdin with immediate EOF self-termination.
+// Binary frame reader on stdin with bounded credential settlement on EOF.
 let readBuf = Buffer.alloc(0);
 
 process.stdin.on("data", (chunk) => {
@@ -482,7 +560,25 @@ process.stdin.on("data", (chunk) => {
   }
 });
 
-process.stdin.on("end", () => process.exit(0));
-process.stdin.on("close", () => process.exit(0));
+let eofHandled = false;
+function handleStdinEOF() {
+  if (eofHandled) return;
+  eofHandled = true;
+  shuttingDown = true;
+  for (const ctrl of activeStreams.values()) ctrl.abort();
+  for (const entry of activeLogins.values()) entry.abort();
+  if (pendingHostCalls.size === 0 && accountRuntimes.size === 0 && accountRuntimePending.size === 0) {
+    process.exit(0);
+    return;
+  }
+  const forceTimer = setTimeout(() => process.exit(0), 5000);
+  forceTimer.unref?.();
+  void settleAllRuntimes()
+    .then(() => waitStdoutFlushed())
+    .finally(() => process.exit(0));
+}
+
+process.stdin.on("end", handleStdinEOF);
+process.stdin.on("close", handleStdinEOF);
 process.stdin.on("error", () => process.exit(0));
 process.stdin.resume();

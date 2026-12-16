@@ -3,6 +3,7 @@
 package pibridge
 
 import (
+	"fmt"
 	"os/exec"
 	"unsafe"
 
@@ -21,7 +22,7 @@ func postStartChildProcess(cmd *exec.Cmd) (func(), error) {
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return func() {}, nil
+		return nil, fmt.Errorf("create Windows Job Object for Pi sidecar: %w", err)
 	}
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -33,18 +34,18 @@ func postStartChildProcess(cmd *exec.Cmd) (func(), error) {
 	)
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}, nil
+		return nil, fmt.Errorf("configure Windows Job Object KILL_ON_JOB_CLOSE: %w", err)
 	}
 	procHandle, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}, nil
+		return nil, fmt.Errorf("open Pi sidecar process handle for Job Object: %w", err)
 	}
 	defer windows.CloseHandle(procHandle)
 
 	if err := windows.AssignProcessToJobObject(job, procHandle); err != nil {
 		_ = windows.CloseHandle(job)
-		return func() {}, nil
+		return nil, fmt.Errorf("assign Pi sidecar process to Windows Job Object: %w", err)
 	}
 	return func() { _ = windows.CloseHandle(job) }, nil
 }

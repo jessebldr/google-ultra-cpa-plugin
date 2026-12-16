@@ -17,15 +17,17 @@ const maxActivationHistory = 512
 
 // Config specifies the private vault directory and optional native Pi auth/session paths.
 type Config struct {
-	VaultDir          string
-	PiAuthPath        string
-	PiSignedInPath    string
-	PiModelsStorePath string
-	PiSessionGlobs    []string
-	SyncNativePi      bool
-	AutoRotateDefault bool
-	EndpointBridgeDef bool
-	PilotEndDate      string
+	VaultDir             string
+	HostAuthDir          string
+	PiAuthPath           string
+	PiSignedInPath       string
+	PiModelsStorePath    string
+	PiSessionGlobs       []string
+	SyncNativePi         bool
+	SyncNativePiExplicit *bool
+	AutoRotateDefault    bool
+	EndpointBridgeDef    bool
+	PilotEndDate         string
 }
 
 // Options carries raw configuration settings before path expansion.
@@ -43,11 +45,14 @@ type Options struct {
 	HomeDir           string
 }
 
-// ResolveConfig derives defaults for both standalone CLIProxyAPI hosts and multi-seat Pi hosts.
+// ResolveConfig derives deterministic absolute paths for both standalone CLIProxyAPI hosts and multi-seat Pi hosts.
+// Note: VaultDir NEVER depends on HostAuthDir so late host callbacks cannot shift the authoritative account store.
 func ResolveConfig(opts Options) Config {
-	home := strings.TrimSpace(opts.HomeDir)
+	home := absClean(opts.HomeDir)
 	if home == "" {
-		home, _ = os.UserHomeDir()
+		if h, err := os.UserHomeDir(); err == nil {
+			home = absClean(h)
+		}
 	}
 
 	seatsRoot := expandPath(strings.TrimSpace(os.Getenv("ROOM_SEATS")), home)
@@ -95,27 +100,25 @@ func ResolveConfig(opts Options) Config {
 
 	vaultDir := expandPath(opts.VaultDir, home)
 	if vaultDir == "" {
-		hostAuth := expandPath(opts.HostAuthDir, home)
-		switch {
-		case hostAuth != "":
-			vaultDir = filepath.Join(filepath.Dir(hostAuth), "google-ultra-cpa-vault")
-		case home != "":
+		if home != "" {
 			vaultDir = filepath.Join(home, ".config", "google-ultra-cpa")
-		default:
-			vaultDir = filepath.Join(os.TempDir(), "google-ultra-cpa-vault")
+		} else {
+			vaultDir = absClean(filepath.Join(os.TempDir(), "google-ultra-cpa-vault"))
 		}
 	}
+	hostAuthDir := expandPath(opts.HostAuthDir, home)
 
 	endpointBridge := true
 	if opts.EndpointBridge != nil {
 		endpointBridge = *opts.EndpointBridge
 	}
 
+	var syncExplicit *bool
 	syncPi := !endpointBridge
 	if opts.SyncNativePi != nil {
-		syncPi = *opts.SyncNativePi
-	} else if strings.TrimSpace(opts.PiAuthPath) != "" || strings.TrimSpace(opts.PiSignedInPath) != "" {
-		syncPi = true
+		val := *opts.SyncNativePi
+		syncPi = val
+		syncExplicit = &val
 	}
 
 	var globs []string
@@ -146,16 +149,33 @@ func ResolveConfig(opts Options) Config {
 	}
 
 	return Config{
-		VaultDir:          vaultDir,
-		PiAuthPath:        piAuth,
-		PiSignedInPath:    signedIn,
-		PiModelsStorePath: modelsStore,
-		PiSessionGlobs:    globs,
-		SyncNativePi:      syncPi,
-		AutoRotateDefault: autoRotate,
-		EndpointBridgeDef: endpointBridge,
-		PilotEndDate:      pilotEnd,
+		VaultDir:             vaultDir,
+		HostAuthDir:          hostAuthDir,
+		PiAuthPath:           piAuth,
+		PiSignedInPath:       signedIn,
+		PiModelsStorePath:    modelsStore,
+		PiSessionGlobs:       globs,
+		SyncNativePi:         syncPi,
+		SyncNativePiExplicit: syncExplicit,
+		AutoRotateDefault:    autoRotate,
+		EndpointBridgeDef:    endpointBridge,
+		PilotEndDate:         pilotEnd,
 	}
+}
+
+// ValidateNonOverlappingPaths rejects configurations where VaultDir or PiAuthPath lives inside CPA's auth-dir.
+func (c Config) ValidateNonOverlappingPaths() error {
+	if c.HostAuthDir == "" {
+		return nil
+	}
+	hostClean := absClean(c.HostAuthDir)
+	if c.VaultDir != "" && pathsOverlap(hostClean, absClean(c.VaultDir)) {
+		return fmt.Errorf("vault_dir %q must not overlap CLIProxyAPI auth-dir %q", c.VaultDir, c.HostAuthDir)
+	}
+	if c.PiAuthPath != "" && isSubpath(hostClean, absClean(c.PiAuthPath)) {
+		return fmt.Errorf("pi_auth_path %q must not reside inside CLIProxyAPI auth-dir %q", c.PiAuthPath, c.HostAuthDir)
+	}
+	return nil
 }
 
 func (c Config) PilotEndTime() time.Time {
@@ -166,20 +186,46 @@ func (c Config) PilotEndTime() time.Time {
 	return t.UTC().Add(24*time.Hour - time.Second)
 }
 
+func absClean(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
 func expandPath(raw, home string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
 	if raw == "~" {
-		return home
+		return absClean(home)
 	}
 	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
 		if home != "" {
-			return filepath.Join(home, raw[2:])
+			return absClean(filepath.Join(home, raw[2:]))
 		}
 	}
-	return filepath.Clean(raw)
+	return absClean(raw)
+}
+
+func pathsOverlap(a, b string) bool {
+	return isSubpath(a, b) || isSubpath(b, a)
+}
+
+func isSubpath(parent, child string) bool {
+	if parent == "" || child == "" {
+		return false
+	}
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
 }
 
 // Account persists one Google AI Ultra account inside the plugin-owned private vault.
@@ -191,7 +237,7 @@ type Account struct {
 	Note            string       `json:"note,omitempty"`
 	Email           string       `json:"email,omitempty"`
 	DpopThumbprint  string       `json:"dpop_thumbprint"`
-	SignedInAt      int64        `json:"signed_in_at"` // Original sign-in Unix seconds (never overwritten on switch)
+	SignedInAt      int64        `json:"signed_in_at"`
 	CreatedAt       int64        `json:"created_at"`
 	UpdatedAt       int64        `json:"updated_at"`
 	Disabled        bool         `json:"disabled,omitempty"`
@@ -230,12 +276,13 @@ type AccountSummary struct {
 }
 
 // CPAProjectionDocument is the secret-free scheduling record materialized into CPA's auth-dir ONLY in Mode B.
-// It holds no DPoP private key and no refresh token; the executor looks up AccountID in the private vault.
+// ProjectionEpoch increments on transitions so CPA's fsnotify content-hash check always reloads re-enabled projections.
 type CPAProjectionDocument struct {
 	Type            string `json:"type"`
 	AuthKind        string `json:"auth_kind"`
 	AccountID       string `json:"account_id"`
 	GrantGeneration uint64 `json:"grant_generation"`
+	ProjectionEpoch uint64 `json:"projection_epoch"`
 	Label           string `json:"label"`
 	Email           string `json:"email,omitempty"`
 	Note            string `json:"note,omitempty"`
@@ -248,7 +295,14 @@ type CPAProjectionDocument struct {
 	Disabled        bool   `json:"disabled,omitempty"`
 }
 
-// ProjectionFileName returns the deterministic CPA scheduling filename for an account ID.
+// ProjectionPlan describes the desired Mode A or Mode B CPA projection file state.
+type ProjectionPlan struct {
+	BridgeEnabled   bool
+	ProjectionEpoch uint64
+	ActiveDocs      []CPAProjectionDocument
+	SuppressFiles   []string
+}
+
 func ProjectionFileName(accountID string) string {
 	return CPAProviderName + "-" + strings.ToLower(strings.TrimSpace(accountID)) + ".json"
 }
@@ -261,11 +315,14 @@ type ActivationWindow struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
-// State persists vault-wide mode overrides, selected Pi account, and activation timeline.
+// State persists vault-wide mode overrides, projection tracking, selected Pi account, and activation timeline.
 type State struct {
 	SelectedPiAccountID string             `json:"selected_pi_account_id,omitempty"`
 	EndpointBridge      *bool              `json:"endpoint_bridge,omitempty"`
 	AutoRotate          *bool              `json:"auto_rotate,omitempty"`
+	ProjectionEpoch     uint64             `json:"projection_epoch,omitempty"`
+	ProjectedFiles      []string           `json:"projected_files,omitempty"`
+	LastProjectedBridge *bool              `json:"last_projected_bridge,omitempty"`
 	LastRotationAt      int64              `json:"last_rotation_at,omitempty"`
 	LastRotationReason  string             `json:"last_rotation_reason,omitempty"`
 	Activations         []ActivationWindow `json:"activations,omitempty"`
@@ -285,7 +342,6 @@ type Snapshot struct {
 	PilotEndAt          time.Time          `json:"pilot_end_at"`
 }
 
-// SaveLoginInput describes a newly completed or imported Pi google-ai-ultra grant.
 type SaveLoginInput struct {
 	TargetAccountID string
 	Label           string
@@ -296,7 +352,6 @@ type SaveLoginInput struct {
 	ModelsCatalog   json.RawMessage
 }
 
-// UpdateMetaInput edits non-secret account fields or clears an active cooldown.
 type UpdateMetaInput struct {
 	AccountID     string
 	Label         *string
@@ -305,7 +360,6 @@ type UpdateMetaInput struct {
 	ClearCooldown bool
 }
 
-// RotationSignal supplies upstream quota and observed error telemetry to EvaluateAutoRotate.
 type RotationSignal struct {
 	HasUpstreamQuota    bool
 	RemainingPercentage float64
@@ -339,7 +393,21 @@ func (v *Vault) Reconfigure(cfg Config) {
 	v.cfg = cfg
 }
 
-// EndpointBridgeEnabled returns the effective Mode B (true) vs Mode A (false) setting.
+func (v *Vault) SetHostAuthDir(hostAuthDir string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if strings.TrimSpace(hostAuthDir) == "" {
+		return nil
+	}
+	next := v.cfg
+	next.HostAuthDir = absClean(hostAuthDir)
+	if err := next.ValidateNonOverlappingPaths(); err != nil {
+		return err
+	}
+	v.cfg = next
+	return nil
+}
+
 func (v *Vault) EndpointBridgeEnabled() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -357,6 +425,9 @@ func (v *Vault) SetRuntimeToggles(endpointBridge *bool, autoRotate *bool, now ti
 	}
 	if endpointBridge != nil {
 		b := *endpointBridge
+		if st.EndpointBridge == nil || *st.EndpointBridge != b {
+			st.ProjectionEpoch++
+		}
 		st.EndpointBridge = &b
 	}
 	if autoRotate != nil {
@@ -380,7 +451,6 @@ func (v *Vault) Snapshot(now time.Time) (Snapshot, error) {
 	return v.buildSnapshotLocked(accounts, st, now), nil
 }
 
-// GetAccount returns a copy of one stored Account (including its credential and GrantGeneration) for worker calls.
 func (v *Vault) GetAccount(accountID string, now time.Time) (*Account, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -401,8 +471,37 @@ func (v *Vault) GetAccount(accountID string, now time.Time) (*Account, error) {
 	return nil, fmt.Errorf("account %q was not found", accountID)
 }
 
+// SyncHostDisabled persists administrative disable/enable toggles made through CPA's /auth-files/status API
+// when the incoming projection matches the current ProjectionEpoch.
+func (v *Vault) SyncHostDisabled(accountID string, projectionEpoch uint64, hostDisabled bool, now time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	st := v.loadStateLocked()
+	if projectionEpoch > 0 && st.ProjectionEpoch > 0 && projectionEpoch < st.ProjectionEpoch {
+		return
+	}
+	accounts, err := v.loadAccountsLocked()
+	if err != nil {
+		return
+	}
+	for i := range accounts {
+		if accounts[i].ID == accountID {
+			if accounts[i].Disabled != hostDisabled {
+				accounts[i].Disabled = hostDisabled
+				accounts[i].UpdatedAt = now.UTC().Unix()
+				_ = v.writeAccountLocked(accounts[i])
+			}
+			return
+		}
+	}
+}
+
 // CommitRefreshCAS atomically persists a token refresh produced by Pi's ModelRuntime ONLY when
-// GrantGeneration still matches expectedGeneration. Returns (false, nil) if a newer re-login superseded the grant.
+// GrantGeneration still matches expectedGeneration. Returns (false, nil) if a newer re-login or deletion superseded it.
 func (v *Vault) CommitRefreshCAS(accountID string, expectedGeneration uint64, updated PiCredential, now time.Time) (bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -426,7 +525,7 @@ func (v *Vault) CommitRefreshCAS(accountID string, expectedGeneration uint64, up
 		return false, nil
 	}
 	acc := accounts[idx]
-	if expectedGeneration > 0 && acc.GrantGeneration != expectedGeneration {
+	if expectedGeneration == 0 || acc.GrantGeneration != expectedGeneration {
 		return false, nil
 	}
 	if acc.DpopThumbprint != "" && updated.Thumbprint() != "" && acc.DpopThumbprint != updated.Thumbprint() {
@@ -463,6 +562,9 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 	defer v.mu.Unlock()
 	now = now.UTC()
 
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return AccountSummary{}, err
+	}
 	if err := input.Credential.Validate(); err != nil {
 		return AccountSummary{}, err
 	}
@@ -491,8 +593,10 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 	}
 
 	var saved Account
+	supersededThumb := ""
 	if targetIdx >= 0 {
 		saved = accounts[targetIdx]
+		supersededThumb = saved.DpopThumbprint
 		saved.GrantGeneration++
 		saved.DpopThumbprint = thumb
 		saved.SignedInAt = now.Unix()
@@ -540,16 +644,23 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 		return AccountSummary{}, err
 	}
 
-	shouldSyncPi := v.syncPiActiveLocked(st) && (input.ActivateInPi || st.SelectedPiAccountID == "" || st.SelectedPiAccountID == saved.ID)
-	if input.ActivateInPi && v.cfg.PiAuthPath != "" {
-		shouldSyncPi = true
+	syncEnabled := v.syncPiActiveLocked(st)
+	explicitSyncOff := v.cfg.SyncNativePiExplicit != nil && !*v.cfg.SyncNativePiExplicit
+	shouldSyncPi := false
+	if !explicitSyncOff && v.cfg.PiAuthPath != "" {
+		if syncEnabled && (input.ActivateInPi || st.SelectedPiAccountID == "" || st.SelectedPiAccountID == saved.ID) {
+			shouldSyncPi = true
+		} else if input.ActivateInPi {
+			shouldSyncPi = true
+		}
 	}
-	if shouldSyncPi && v.cfg.PiAuthPath != "" {
-		if err := v.projectToNativePiLocked(&st, saved, input.ModelsCatalog, "login", now); err != nil {
+
+	if shouldSyncPi {
+		if err := v.projectToNativePiLocked(&st, saved, supersededThumb, input.ModelsCatalog, "login", now); err != nil {
 			return AccountSummary{}, err
 		}
 	} else {
-		if len(bytes.TrimSpace(input.ModelsCatalog)) > 0 && v.syncPiActiveLocked(st) && v.cfg.PiModelsStorePath != "" {
+		if len(bytes.TrimSpace(input.ModelsCatalog)) > 0 && syncEnabled && v.cfg.PiModelsStorePath != "" {
 			_ = writePiModelsCatalog(v.cfg.PiModelsStorePath, input.ModelsCatalog)
 		}
 		if err := v.writeStateLocked(st); err != nil {
@@ -560,13 +671,15 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 	return summarizeAccount(saved, st.SelectedPiAccountID == saved.ID, now), nil
 }
 
-// ActivateInPi switches native Pi's auth.json and signed-in.json to accountID, preserving the account's original SignedInAt.
 func (v *Vault) ActivateInPi(accountID string, modelsCatalog json.RawMessage, reason string, now time.Time) (AccountSummary, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
 	accountID = strings.TrimSpace(accountID)
 
+	if v.cfg.SyncNativePiExplicit != nil && !*v.cfg.SyncNativePiExplicit {
+		return AccountSummary{}, errors.New("sync_native_pi is disabled in configuration")
+	}
 	accounts, st, err := v.reconcileLocked(now)
 	if err != nil {
 		return AccountSummary{}, err
@@ -587,7 +700,7 @@ func (v *Vault) ActivateInPi(accountID string, modelsCatalog json.RawMessage, re
 	if reason == "" {
 		reason = "manual"
 	}
-	if err := v.projectToNativePiLocked(&st, *target, modelsCatalog, reason, now); err != nil {
+	if err := v.projectToNativePiLocked(&st, *target, "", modelsCatalog, reason, now); err != nil {
 		return AccountSummary{}, err
 	}
 	return summarizeAccount(*target, true, now), nil
@@ -631,11 +744,16 @@ func (v *Vault) UpdateMeta(input UpdateMetaInput, now time.Time) (AccountSummary
 		}
 		acc.Note = note
 	}
+	stateDirty := false
 	if input.Disabled != nil {
 		if *input.Disabled && v.syncPiActiveLocked(st) && st.SelectedPiAccountID == acc.ID {
 			return AccountSummary{}, errors.New("switch Pi to another account before disabling the active Pi account")
 		}
-		acc.Disabled = *input.Disabled
+		if acc.Disabled != *input.Disabled {
+			acc.Disabled = *input.Disabled
+			st.ProjectionEpoch++
+			stateDirty = true
+		}
 	}
 	if input.ClearCooldown {
 		acc.CooldownUntil = 0
@@ -644,6 +762,11 @@ func (v *Vault) UpdateMeta(input UpdateMetaInput, now time.Time) (AccountSummary
 	acc.UpdatedAt = now.Unix()
 	if err := v.writeAccountLocked(acc); err != nil {
 		return AccountSummary{}, err
+	}
+	if stateDirty {
+		if err := v.writeStateLocked(st); err != nil {
+			return AccountSummary{}, err
+		}
 	}
 	return summarizeAccount(acc, st.SelectedPiAccountID == acc.ID, now), nil
 }
@@ -668,23 +791,43 @@ func (v *Vault) Delete(accountID string, removeActiveFromPi bool, now time.Time)
 	if target == nil {
 		return fmt.Errorf("account %q was not found", id)
 	}
-	if st.SelectedPiAccountID == target.ID {
-		if v.syncPiActiveLocked(st) && !removeActiveFromPi {
+
+	// Always verify the live native Pi auth.json under its file lock before deleting!
+	// If native Pi was externally switched to another account B, NEVER delete B's credential.
+	if st.SelectedPiAccountID == target.ID || removeActiveFromPi {
+		if v.syncPiActiveLocked(st) && st.SelectedPiAccountID == target.ID && !removeActiveFromPi {
 			return errors.New("switch Pi to another account or confirm signing out Pi's active auth.json before deleting")
 		}
-		if removeActiveFromPi && v.cfg.PiAuthPath != "" {
-			if err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
-				return removePiAuthCredential(resolved)
-			}); err != nil {
+		if removeActiveFromPi && v.cfg.PiAuthPath != "" && (v.cfg.SyncNativePiExplicit == nil || *v.cfg.SyncNativePiExplicit) {
+			resolvedAuth, resErr := ResolveTargetPath(v.cfg.PiAuthPath)
+			if resErr == nil {
+				if _, statErr := os.Stat(resolvedAuth); statErr == nil {
+					err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
+						cur, ok, readErr := readPiAuthCredential(resolved)
+						if readErr != nil || !ok {
+							return readErr
+						}
+						if cur.Thumbprint() != target.DpopThumbprint {
+							// Another account is now active in native Pi auth.json — adopt/preserve it untouched!
+							return nil
+						}
+						return removePiAuthCredential(resolved)
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if st.SelectedPiAccountID == target.ID {
+			closeOpenActivation(&st, now.UnixMilli())
+			st.SelectedPiAccountID = ""
+			if err := v.writeStateLocked(st); err != nil {
 				return err
 			}
 		}
-		closeOpenActivation(&st, now.UnixMilli())
-		st.SelectedPiAccountID = ""
-		if err := v.writeStateLocked(st); err != nil {
-			return err
-		}
 	}
+
 	accFile := filepath.Join(v.accountsDirLocked(), target.ID+".json")
 	if err := os.Remove(accFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -692,7 +835,6 @@ func (v *Vault) Delete(accountID string, removeActiveFromPi bool, now time.Time)
 	return nil
 }
 
-// ParkAccount marks an account as cooling down until resetAt (e.g. after 0% quota or monthly allowance 429).
 func (v *Vault) ParkAccount(accountID string, reason string, until time.Time, now time.Time) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -713,7 +855,6 @@ func (v *Vault) ParkAccount(accountID string, reason string, until time.Time, no
 	}
 }
 
-// EvaluateAutoRotate switches native Pi's auth.json to the healthiest standby account when auto_rotate is enabled.
 func (v *Vault) EvaluateAutoRotate(signals map[string]RotationSignal, modelsCatalog json.RawMessage, now time.Time) (string, string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -815,27 +956,55 @@ func (v *Vault) EvaluateAutoRotate(signals map[string]RotationSignal, modelsCata
 	chosen := accounts[bestIdx]
 	st.LastRotationAt = now.Unix()
 	st.LastRotationReason = fmt.Sprintf("%s -> %s (%s)", active.Label, chosen.Label, trigger)
-	if err := v.projectToNativePiLocked(&st, chosen, modelsCatalog, "auto_rotate:"+trigger, now); err != nil {
+	if err := v.projectToNativePiLocked(&st, chosen, "", modelsCatalog, "auto_rotate:"+trigger, now); err != nil {
 		return "", "", err
 	}
 	return chosen.ID, trigger, nil
 }
 
-// BuildProjectionBuilds returns the secret-free CPA scheduling documents for Mode B reconciliation.
-func (v *Vault) BuildProjections(now time.Time) ([]CPAProjectionDocument, bool, error) {
+// PlanProjections computes the desired Mode A or Mode B CPA projection plan with a monotonic ProjectionEpoch.
+// On Mode A <-> Mode B transitions, ProjectionEpoch increments so CPA's fsnotify hash check always re-evaluates files.
+func (v *Vault) PlanProjections(now time.Time) (ProjectionPlan, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
+
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return ProjectionPlan{}, err
+	}
 	accounts, st, err := v.reconcileLocked(now)
 	if err != nil {
-		return nil, false, err
+		return ProjectionPlan{}, err
 	}
 	bridgeOn := v.effectiveEndpointBridgeLocked(st)
-	if !bridgeOn {
-		return nil, false, nil
+	stateDirty := false
+	if st.ProjectionEpoch == 0 {
+		st.ProjectionEpoch = 1
+		stateDirty = true
 	}
+	if st.LastProjectedBridge == nil || *st.LastProjectedBridge != bridgeOn {
+		st.ProjectionEpoch++
+		b := bridgeOn
+		st.LastProjectedBridge = &b
+		stateDirty = true
+	}
+
+	if !bridgeOn {
+		if stateDirty {
+			_ = v.writeStateLocked(st)
+		}
+		return ProjectionPlan{
+			BridgeEnabled:   false,
+			ProjectionEpoch: st.ProjectionEpoch,
+			SuppressFiles:   append([]string(nil), st.ProjectedFiles...),
+		}, nil
+	}
+
+	activeSet := make(map[string]struct{}, len(accounts))
 	docs := make([]CPAProjectionDocument, 0, len(accounts))
 	for _, acc := range accounts {
+		fname := ProjectionFileName(acc.ID)
+		activeSet[fname] = struct{}{}
 		expStr := ""
 		if exp := acc.Credential.ExpiresTime(); !exp.IsZero() {
 			expStr = exp.Format(time.RFC3339)
@@ -845,6 +1014,7 @@ func (v *Vault) BuildProjections(now time.Time) ([]CPAProjectionDocument, bool, 
 			AuthKind:        "oauth",
 			AccountID:       acc.ID,
 			GrantGeneration: acc.GrantGeneration,
+			ProjectionEpoch: st.ProjectionEpoch,
 			Label:           acc.Label,
 			Email:           acc.Email,
 			Note:            acc.Note,
@@ -857,10 +1027,75 @@ func (v *Vault) BuildProjections(now time.Time) ([]CPAProjectionDocument, bool, 
 			Disabled:        acc.Disabled,
 		})
 	}
-	return docs, true, nil
+
+	var suppress []string
+	trackedSet := make(map[string]struct{}, len(st.ProjectedFiles)+len(activeSet))
+	for _, prev := range st.ProjectedFiles {
+		if _, active := activeSet[prev]; !active {
+			suppress = append(suppress, prev)
+		} else {
+			trackedSet[prev] = struct{}{}
+		}
+	}
+	for fname := range activeSet {
+		if _, had := trackedSet[fname]; !had {
+			trackedSet[fname] = struct{}{}
+			stateDirty = true
+		}
+	}
+	if len(suppress) > 0 {
+		stateDirty = true
+	}
+	nextTracked := make([]string, 0, len(trackedSet))
+	for fname := range trackedSet {
+		nextTracked = append(nextTracked, fname)
+	}
+	sort.Strings(nextTracked)
+	st.ProjectedFiles = nextTracked
+	if stateDirty {
+		_ = v.writeStateLocked(st)
+	}
+
+	return ProjectionPlan{
+		BridgeEnabled:   true,
+		ProjectionEpoch: st.ProjectionEpoch,
+		ActiveDocs:      docs,
+		SuppressFiles:   suppress,
+	}, nil
 }
 
-// AccountAt attributes a local Pi .jsonl session timestamp (Unix ms) to the active account at that moment.
+// RecordProjectedFiles marks projection filenames that were successfully written to CPA's auth-dir
+// so a subsequent switch to Mode A knows to suppress them even if host.auth.list is empty.
+func (v *Vault) RecordProjectedFiles(files []string) {
+	if len(files) == 0 {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	st := v.loadStateLocked()
+	set := make(map[string]struct{}, len(st.ProjectedFiles)+len(files))
+	for _, f := range st.ProjectedFiles {
+		set[f] = struct{}{}
+	}
+	changed := false
+	for _, f := range files {
+		if _, ok := set[f]; !ok {
+			set[f] = struct{}{}
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	merged := make([]string, 0, len(set))
+	for f := range set {
+		merged = append(merged, f)
+	}
+	sort.Strings(merged)
+	st.ProjectedFiles = merged
+	_ = v.writeStateLocked(st)
+}
+
 func AccountAt(activations []ActivationWindow, accounts []AccountSummary, timestampMs int64) string {
 	for i := len(activations) - 1; i >= 0; i-- {
 		w := activations[i]
@@ -877,7 +1112,7 @@ func AccountAt(activations []ActivationWindow, accounts []AccountSummary, timest
 	return ""
 }
 
-// ---- Internal vault reconciliation & file helpers ----
+// ---- Internal vault reconciliation & recoverable file switch helpers ----
 
 func (v *Vault) effectiveEndpointBridgeLocked(st State) bool {
 	if st.EndpointBridge != nil {
@@ -894,8 +1129,8 @@ func (v *Vault) effectiveAutoRotateLocked(st State) bool {
 }
 
 func (v *Vault) syncPiActiveLocked(st State) bool {
-	if v.cfg.SyncNativePi {
-		return true
+	if v.cfg.SyncNativePiExplicit != nil {
+		return *v.cfg.SyncNativePiExplicit
 	}
 	return !v.effectiveEndpointBridgeLocked(st)
 }
@@ -953,7 +1188,6 @@ func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
 			return nil
 		})
 		if lockErr != nil || innerErr != nil {
-			// Lock contention or transient read failure never records a false sign-out.
 			return accounts, st, nil
 		}
 	}
@@ -967,6 +1201,17 @@ func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
 		return accounts, st, nil
 	}
 
+	accounts, stateDirty, err := v.adoptOrHarvestLiveGrantLocked(accounts, &st, liveCred, resolvedAuth, now)
+	if err != nil {
+		return nil, State{}, err
+	}
+	if stateDirty {
+		_ = v.writeStateLocked(st)
+	}
+	return accounts, st, nil
+}
+
+func (v *Vault) adoptOrHarvestLiveGrantLocked(accounts []Account, st *State, liveCred PiCredential, resolvedAuth string, now time.Time) ([]Account, bool, error) {
 	thumb := liveCred.Thumbprint()
 	matchIdx := -1
 	for i := range accounts {
@@ -994,7 +1239,7 @@ func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
 			}
 		}
 		if st.SelectedPiAccountID != acc.ID {
-			closeOpenActivation(&st, now.UnixMilli())
+			closeOpenActivation(st, now.UnixMilli())
 			st.SelectedPiAccountID = acc.ID
 			startMs := now.UnixMilli()
 			if len(st.Activations) == 0 && acc.SignedInAt > 0 {
@@ -1007,53 +1252,51 @@ func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
 			})
 			stateDirty = true
 		}
-	} else {
-		// Adopt a pre-existing or externally CLI-logged-in Pi auth.json grant into the vault without overwriting it.
-		signedAt := readPiSignedInTimestamp(v.cfg.PiSignedInPath)
-		if signedAt <= 0 {
-			if info, statErr := os.Stat(resolvedAuth); statErr == nil {
-				signedAt = info.ModTime().UTC().Unix()
-			} else {
-				signedAt = now.Unix()
-			}
-		}
-		id := v.uniqueAccountIDLocked(accounts)
-		adopted := Account{
-			ID:              id,
-			GrantGeneration: 1,
-			Label:           fmt.Sprintf("Google Ultra %d", len(accounts)+1),
-			DpopThumbprint:  thumb,
-			SignedInAt:      signedAt,
-			CreatedAt:       now.Unix(),
-			UpdatedAt:       now.Unix(),
-			Credential:      liveCred,
-		}
-		if err := v.writeAccountLocked(adopted); err != nil {
-			return nil, State{}, err
-		}
-		accounts = append(accounts, adopted)
-
-		closeOpenActivation(&st, now.UnixMilli())
-		st.SelectedPiAccountID = adopted.ID
-		startMs := now.UnixMilli()
-		if len(st.Activations) == 0 && signedAt > 0 {
-			startMs = signedAt * 1000
-		}
-		st.Activations = appendActivation(st.Activations, ActivationWindow{
-			AccountID:   adopted.ID,
-			ActivatedAt: startMs,
-			Reason:      "adopted",
-		})
-		stateDirty = true
+		return accounts, stateDirty, nil
 	}
 
-	if stateDirty {
-		_ = v.writeStateLocked(st)
+	signedAt := readPiSignedInTimestamp(v.cfg.PiSignedInPath)
+	if signedAt <= 0 {
+		if info, statErr := os.Stat(resolvedAuth); statErr == nil {
+			signedAt = info.ModTime().UTC().Unix()
+		} else {
+			signedAt = now.Unix()
+		}
 	}
-	return accounts, st, nil
+	id := v.uniqueAccountIDLocked(accounts)
+	adopted := Account{
+		ID:              id,
+		GrantGeneration: 1,
+		Label:           fmt.Sprintf("Google Ultra %d", len(accounts)+1),
+		DpopThumbprint:  thumb,
+		SignedInAt:      signedAt,
+		CreatedAt:       now.Unix(),
+		UpdatedAt:       now.Unix(),
+		Credential:      liveCred,
+	}
+	if err := v.writeAccountLocked(adopted); err != nil {
+		return nil, false, err
+	}
+	accounts = append(accounts, adopted)
+
+	closeOpenActivation(st, now.UnixMilli())
+	st.SelectedPiAccountID = adopted.ID
+	startMs := now.UnixMilli()
+	if len(st.Activations) == 0 && signedAt > 0 {
+		startMs = signedAt * 1000
+	}
+	st.Activations = appendActivation(st.Activations, ActivationWindow{
+		AccountID:   adopted.ID,
+		ActivatedAt: startMs,
+		Reason:      "adopted",
+	})
+	return accounts, true, nil
 }
 
-func (v *Vault) projectToNativePiLocked(st *State, target Account, modelsCatalog json.RawMessage, reason string, now time.Time) error {
+// projectToNativePiLocked executes the multi-file switch (auth.json + signed-in.json + models-store.json)
+// entirely inside the resolved auth.json file lock, preserving/adopting any externally changed grant first
+// and rolling back auth.json if signed-in.json fails to commit.
+func (v *Vault) projectToNativePiLocked(st *State, target Account, supersededThumb string, modelsCatalog json.RawMessage, reason string, now time.Time) error {
 	if strings.TrimSpace(v.cfg.PiAuthPath) == "" {
 		return errors.New("pi_auth_path is not configured")
 	}
@@ -1061,32 +1304,41 @@ func (v *Vault) projectToNativePiLocked(st *State, target Account, modelsCatalog
 	if signedAt <= 0 {
 		signedAt = now.Unix()
 	}
-	if v.cfg.PiSignedInPath != "" {
-		if err := writePiSignedInTimestamp(v.cfg.PiSignedInPath, signedAt); err != nil {
-			return err
-		}
-	}
-	if len(bytes.TrimSpace(modelsCatalog)) > 0 && v.cfg.PiModelsStorePath != "" {
-		if err := writePiModelsCatalog(v.cfg.PiModelsStorePath, modelsCatalog); err != nil {
-			return err
-		}
-	}
+
 	err := WithFileLock(v.cfg.PiAuthPath, defaultLockTimeout, func(resolved string) error {
+		prevAuthBytes, prevExistErr := os.ReadFile(resolved)
+		hadPrevAuth := prevExistErr == nil
+
 		if cur, ok, readErr := readPiAuthCredential(resolved); readErr == nil && ok {
-			if curThumb := cur.Thumbprint(); curThumb != "" && curThumb != target.DpopThumbprint {
+			if curThumb := cur.Thumbprint(); curThumb != "" && curThumb != target.DpopThumbprint && curThumb != supersededThumb {
 				if existingList, loadErr := v.loadAccountsLocked(); loadErr == nil {
-					for _, ex := range existingList {
-						if ex.DpopThumbprint == curThumb && CredentialIsFresher(cur, ex.Credential) {
-							ex.Credential = cur
-							ex.UpdatedAt = now.Unix()
-							_ = v.writeAccountLocked(ex)
-							break
-						}
-					}
+					_, _, _ = v.adoptOrHarvestLiveGrantLocked(existingList, st, cur, resolved, now)
 				}
+			} else if curThumb == target.DpopThumbprint && CredentialIsFresher(cur, target.Credential) {
+				target.Credential = cur
+				target.UpdatedAt = now.Unix()
+				_ = v.writeAccountLocked(target)
 			}
 		}
-		return writePiAuthCredential(resolved, target.Credential)
+
+		if err := writePiAuthCredential(resolved, target.Credential); err != nil {
+			return err
+		}
+		if v.cfg.PiSignedInPath != "" {
+			if err := writePiSignedInTimestamp(v.cfg.PiSignedInPath, signedAt); err != nil {
+				// Roll back auth.json so auth.json and signed-in.json cannot diverge!
+				if hadPrevAuth {
+					_ = AtomicWritePrivate(resolved, prevAuthBytes)
+				} else {
+					_ = os.Remove(resolved)
+				}
+				return err
+			}
+		}
+		if len(bytes.TrimSpace(modelsCatalog)) > 0 && v.cfg.PiModelsStorePath != "" {
+			_ = writePiModelsCatalog(v.cfg.PiModelsStorePath, modelsCatalog)
+		}
+		return nil
 	})
 	if err != nil {
 		return err

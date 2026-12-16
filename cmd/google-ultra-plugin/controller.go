@@ -25,9 +25,10 @@ import (
 )
 
 const (
-	quotaCacheTTL     = 60 * time.Second
-	quotaRefreshFloor = 10 * time.Second
-	loginSessionTTL   = 15 * time.Minute
+	quotaCacheTTL           = 60 * time.Second
+	quotaRefreshFloor       = 10 * time.Second
+	loginSessionTTL         = 15 * time.Minute
+	autoRotateCheckInterval = 60 * time.Second
 )
 
 type quotaCacheEntry struct {
@@ -64,6 +65,23 @@ type pluginController struct {
 	pacer        *ultraadapter.Pacer
 	telemetry    *ultratelemetry.Collector
 
+	// Generation-bound Mode B execution admission & immediate B->A cancellation.
+	admMu        sync.Mutex
+	bridgeEpoch  uint64
+	bridgeCtx    context.Context
+	bridgeCancel context.CancelFunc
+	quiesced     bool
+
+	// Autonomous background auto-rotation monitor.
+	monitorCancel context.CancelFunc
+	monitorDone   chan struct{}
+
+	// Serialized dirty-generation CPA projection reconciler.
+	reconcileMu          sync.Mutex
+	reconcileReqGen      atomic.Uint64
+	reconcileDoneGen     atomic.Uint64
+	reconcileWakeRunning atomic.Bool
+
 	quotaMu          sync.Mutex
 	quotaCache       map[string]quotaCacheEntry
 	quotaLastRefresh map[string]time.Time
@@ -73,8 +91,7 @@ type pluginController struct {
 	loginSessions map[string]*loginSession
 	stateToLogin  map[string]string
 
-	reconcilePending atomic.Bool
-	bootstrapOnce    atomic.Bool
+	bootstrapOnce atomic.Bool
 }
 
 func newPluginController() *pluginController {
@@ -83,6 +100,7 @@ func newPluginController() *pluginController {
 	v := ultravault.NewVault(vaultCfg)
 	rtOpts := buildRuntimeOptions(def, vaultCfg)
 	rtMgr := piruntime.NewManager(rtOpts)
+	bCtx, bCancel := context.WithCancel(context.Background())
 
 	c := &pluginController{
 		vault:            v,
@@ -90,6 +108,9 @@ func newPluginController() *pluginController {
 		thoughtCache:     ultraadapter.NewThoughtReplayCache(30 * time.Minute),
 		pacer:            ultraadapter.NewPacer(0, 0),
 		telemetry:        ultratelemetry.NewCollector(vaultCfg.PiSessionGlobs),
+		bridgeEpoch:      1,
+		bridgeCtx:        bCtx,
+		bridgeCancel:     bCancel,
 		quotaCache:       make(map[string]quotaCacheEntry),
 		quotaLastRefresh: make(map[string]time.Time),
 		loginSessions:    make(map[string]*loginSession),
@@ -97,8 +118,14 @@ func newPluginController() *pluginController {
 	}
 	c.cfgSnap.Store(&def)
 	c.pool = pibridge.NewPool(filepath.Join(vaultCfg.VaultDir, "ipc"), func(accountID string, grantGeneration uint64, updated ultravault.PiCredential) error {
-		_, err := c.vault.CommitRefreshCAS(accountID, grantGeneration, updated, clockNow())
-		return err
+		committed, err := c.vault.CommitRefreshCAS(accountID, grantGeneration, updated, clockNow())
+		if err != nil {
+			return err
+		}
+		if !committed {
+			return errors.New("stale grant generation or deleted account; refresh rejected")
+		}
+		return nil
 	})
 	return c
 }
@@ -155,7 +182,9 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 	vaultCfg := buildVaultConfig(next)
 	c.vault.Reconfigure(vaultCfg)
 	if next.EndpointBridgeExplicit != nil || next.AutoRotate != nil {
-		_, _ = c.vault.SetRuntimeToggles(next.EndpointBridgeExplicit, next.AutoRotate, clockNow())
+		if _, err := c.vault.SetRuntimeToggles(next.EndpointBridgeExplicit, next.AutoRotate, clockNow()); err != nil {
+			return err
+		}
 	}
 
 	c.rtMgr.Reconfigure(buildRuntimeOptions(next, vaultCfg))
@@ -164,6 +193,10 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 	c.pool.SetScratchDir(filepath.Join(vaultCfg.VaultDir, "ipc"))
 	c.pool.Reopen()
 	c.cfgSnap.Store(&next)
+
+	bridgeOn := c.vault.EndpointBridgeEnabled()
+	c.rotateBridgeEpoch(bridgeOn, false)
+	c.ensureAutoRotateMonitor()
 
 	if next.AutoBootstrapPi && c.bootstrapOnce.CompareAndSwap(false, true) {
 		go func() {
@@ -179,6 +212,8 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 	return nil
 }
 
+// NoteHostConfig records host-supplied AuthDir (for non-overlap validation only — NEVER moving VaultDir!)
+// and HostProxyURL when no explicit plugin proxy_url was configured.
 func (c *pluginController) NoteHostConfig(host pluginapi.HostConfigSummary) {
 	authDir := strings.TrimSpace(host.AuthDir)
 	proxyURL := strings.TrimSpace(host.ProxyURL)
@@ -186,29 +221,104 @@ func (c *pluginController) NoteHostConfig(host pluginapi.HostConfigSummary) {
 		return
 	}
 	c.cfgMu.Lock()
+	defer c.cfgMu.Unlock()
+
 	cur := c.ConfigSnapshot()
 	changed := false
 	if authDir != "" && cur.HostAuthDir == "" {
-		cur.HostAuthDir = authDir
-		changed = true
+		if err := c.vault.SetHostAuthDir(authDir); err == nil {
+			cur.HostAuthDir = authDir
+			changed = true
+		}
 	}
 	if proxyURL != "" && cur.HostProxyURL == "" {
 		cur.HostProxyURL = proxyURL
 		changed = true
 	}
 	if changed {
-		vaultCfg := buildVaultConfig(cur)
-		c.vault.Reconfigure(vaultCfg)
+		vaultCfg := c.vault.Config()
 		c.rtMgr.Reconfigure(buildRuntimeOptions(cur, vaultCfg))
-		c.telemetry.SetSessionGlobs(vaultCfg.PiSessionGlobs)
-		c.pool.SetScratchDir(filepath.Join(vaultCfg.VaultDir, "ipc"))
 		c.cfgSnap.Store(&cur)
 	}
-	c.cfgMu.Unlock()
 }
 
 func (c *pluginController) EndpointBridgeEnabled() bool {
+	c.admMu.Lock()
+	quiesced := c.quiesced
+	c.admMu.Unlock()
+	if quiesced {
+		return false
+	}
 	return c.vault.EndpointBridgeEnabled()
+}
+
+// BeginBridgeInvocation binds an execution request to the current Mode B admission epoch.
+// If Mode B is disabled or transitions B -> A while paced or streaming, invCtx cancels immediately.
+func (c *pluginController) BeginBridgeInvocation(parent context.Context) (context.Context, uint64, context.CancelFunc, error) {
+	if !c.vault.EndpointBridgeEnabled() {
+		return nil, 0, nil, requireEndpointBridgeEnabledErr()
+	}
+	c.admMu.Lock()
+	if c.quiesced {
+		c.admMu.Unlock()
+		return nil, 0, nil, pluginStatusError{status: 503, message: "Google Ultra plugin is quiescing"}
+	}
+	epoch := c.bridgeEpoch
+	baseCtx := c.bridgeCtx
+	c.admMu.Unlock()
+
+	invCtx, cancel := context.WithCancel(parent)
+	stopWatch := context.AfterFunc(baseCtx, cancel)
+	wrappedCancel := func() {
+		stopWatch()
+		cancel()
+	}
+	return invCtx, epoch, wrappedCancel, nil
+}
+
+func (c *pluginController) BridgeEpochMatches(epoch uint64) bool {
+	if !c.vault.EndpointBridgeEnabled() {
+		return false
+	}
+	c.admMu.Lock()
+	ok := !c.quiesced && c.bridgeEpoch == epoch
+	c.admMu.Unlock()
+	return ok
+}
+
+func (c *pluginController) rotateBridgeEpoch(bridgeOn bool, markQuiesced bool) {
+	c.admMu.Lock()
+	prevCancel := c.bridgeCancel
+	if !bridgeOn || markQuiesced {
+		c.bridgeEpoch++
+		bCtx, bCancel := context.WithCancel(context.Background())
+		c.bridgeCtx = bCtx
+		c.bridgeCancel = bCancel
+	} else if c.quiesced {
+		c.bridgeEpoch++
+		bCtx, bCancel := context.WithCancel(context.Background())
+		c.bridgeCtx = bCtx
+		c.bridgeCancel = bCancel
+	}
+	c.quiesced = markQuiesced
+	c.admMu.Unlock()
+
+	if (!bridgeOn || markQuiesced) && prevCancel != nil {
+		prevCancel()
+	}
+}
+
+func (c *pluginController) InvalidateInFlightForAccountChange() {
+	c.admMu.Lock()
+	prevCancel := c.bridgeCancel
+	c.bridgeEpoch++
+	bCtx, bCancel := context.WithCancel(context.Background())
+	c.bridgeCtx = bCtx
+	c.bridgeCancel = bCancel
+	c.admMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 }
 
 func (c *pluginController) EffectiveProxyURL(accountProxy string) string {
@@ -223,6 +333,9 @@ func (c *pluginController) EffectiveProxyURL(accountProxy string) string {
 }
 
 func (c *pluginController) QuiesceAndStop() {
+	c.rotateBridgeEpoch(false, true)
+	c.stopAutoRotateMonitor()
+
 	c.loginMu.Lock()
 	ids := make([]string, 0, len(c.loginSessions))
 	for id, sess := range c.loginSessions {
@@ -236,7 +349,97 @@ func (c *pluginController) QuiesceAndStop() {
 	for _, id := range ids {
 		_ = c.CancelLogin(id)
 	}
-	c.pool.QuiesceAndStop(3 * time.Second)
+	c.pool.QuiesceAndStop(16 * time.Second)
+}
+
+func (c *pluginController) ensureAutoRotateMonitor() {
+	c.admMu.Lock()
+	if c.quiesced || c.monitorCancel != nil {
+		c.admMu.Unlock()
+		return
+	}
+	mCtx, mCancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.monitorCancel = mCancel
+	c.monitorDone = done
+	c.admMu.Unlock()
+
+	go func() {
+		defer close(done)
+		defer recoverGoroutine("auto_rotate_monitor")
+		ticker := time.NewTicker(autoRotateCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-mCtx.Done():
+				return
+			case <-ticker.C:
+				c.runBackgroundAutoRotateCheck(mCtx)
+			}
+		}
+	}()
+}
+
+func (c *pluginController) stopAutoRotateMonitor() {
+	c.admMu.Lock()
+	cancel := c.monitorCancel
+	done := c.monitorDone
+	c.monitorCancel = nil
+	c.monitorDone = nil
+	c.admMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (c *pluginController) runBackgroundAutoRotateCheck(ctx context.Context) {
+	now := clockNow()
+	snap, err := c.vault.Snapshot(now)
+	if err != nil || !snap.AutoRotate || !snap.SyncNativePi || len(snap.Accounts) < 2 {
+		return
+	}
+	rtStatus := c.rtMgr.Detect(ctx)
+	quotas := make(map[string]ultratelemetry.AccountQuota, len(snap.Accounts))
+	if rtStatus.Ready {
+		for _, acc := range snap.Accounts {
+			if ctx.Err() != nil {
+				return
+			}
+			if !acc.Disabled {
+				quotas[acc.ID] = c.FetchAccountQuota(ctx, acc.ID, false)
+			}
+		}
+	}
+	telem := c.telemetry.Collect(snap, now)
+	signals := buildRotationSignals(snap.Accounts, quotas, telem)
+	_, _, _ = c.vault.EvaluateAutoRotate(signals, ultraadapter.PiModelsStoreCatalogJSON(rtStatus.Models), clockNow())
+}
+
+func buildRotationSignals(
+	accounts []ultravault.AccountSummary,
+	quotas map[string]ultratelemetry.AccountQuota,
+	telem ultratelemetry.Summary,
+) map[string]ultravault.RotationSignal {
+	signals := make(map[string]ultravault.RotationSignal, len(accounts))
+	for _, acc := range accounts {
+		q := quotas[acc.ID]
+		at := telem.ByAccount[acc.ID]
+		signals[acc.ID] = ultravault.RotationSignal{
+			HasUpstreamQuota:    q.Available,
+			RemainingPercentage: q.RemainingPercentage,
+			QuotaResetAt:        q.ResetTime,
+			AuthRejected:        q.AuthRejected,
+			ObservedAllowanceAt: at.LastAllowance429At,
+			AllowanceResetAt:    at.AllowanceResetUntil,
+			ObservedBurst429At:  at.LastBurst429At,
+			ObservedAuthErrAt:   at.LastAuthErrorAt,
+		}
+	}
+	return signals
 }
 
 func (c *pluginController) AcquireWorker(ctx context.Context, accountProxy string) (*pibridge.Worker, piruntime.Status, error) {
@@ -248,98 +451,164 @@ func (c *pluginController) AcquireWorker(ctx context.Context, accountProxy strin
 		}
 		return nil, st, errors.New(msg)
 	}
-	wk, err := c.pool.Acquire(ctx, st.NodePath, st.PackageDir, c.EffectiveProxyURL(accountProxy))
+	wk, err := c.pool.Acquire(ctx, st.NodePath, st.PackageDir, st.Revision, c.EffectiveProxyURL(accountProxy))
 	if err != nil {
 		return nil, st, err
 	}
 	return wk, st, nil
 }
 
-// ScheduleProjectionReconcile triggers asynchronous Mode A <-> Mode B CPA scheduling AuthFile synchronization
-// outside lifecycle and auth.parse locks so synchronous host.auth.save callbacks never deadlock.
+// ScheduleProjectionReconcile bumps the dirty generation counter and wakes the single serialized reconciler loop.
 func (c *pluginController) ScheduleProjectionReconcile() {
-	if !c.reconcilePending.CompareAndSwap(false, true) {
+	c.reconcileReqGen.Add(1)
+	if !c.reconcileWakeRunning.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
 		defer recoverGoroutine("reconcile_projections")
-		defer c.reconcilePending.Store(false)
-		time.Sleep(25 * time.Millisecond)
-		c.ReconcileCPAProjectionsNow()
+		defer c.reconcileWakeRunning.Store(false)
+		time.Sleep(20 * time.Millisecond)
+		_ = c.ReconcileCPAProjectionsNow()
 	}()
 }
 
-func (c *pluginController) ReconcileCPAProjectionsNow() {
+// ReconcileCPAProjectionsNow runs serialized projection reconciliation passes until reconcileDoneGen catches up with reconcileReqGen.
+func (c *pluginController) ReconcileCPAProjectionsNow() error {
 	if hostAPI.Load() == nil && hostCallOverride == nil {
-		return
+		return nil
 	}
-	docs, bridgeOn, err := c.vault.BuildProjections(clockNow())
-	if err != nil {
-		return
-	}
+	target := c.reconcileReqGen.Add(1)
 
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+
+	var lastErr error
+	for {
+		curTarget := max(target, c.reconcileReqGen.Load())
+		if c.reconcileDoneGen.Load() >= curTarget {
+			return lastErr
+		}
+		if err := c.runOneProjectionPass(); err != nil {
+			lastErr = err
+		}
+		c.reconcileDoneGen.Store(curTarget)
+		if c.reconcileReqGen.Load() <= curTarget {
+			return lastErr
+		}
+	}
+}
+
+func (c *pluginController) runOneProjectionPass() error {
+	now := clockNow()
+
+	// Step 1: Query host.auth.list first and sync any administrative CPA disable/enable change before overwriting projections!
 	var listed struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
 	hasHostList := callHostJSON(pluginabi.MethodHostAuthList, nil, &listed) == nil
-
-	if !bridgeOn {
-		// Mode A: create ZERO new CPA files, and suppress any previously projected Mode B files
-		// by saving a minimal suppressed marker so auth.parse returns Handled=true with 0 Auth records.
-		if !hasHostList {
-			return
-		}
+	if hasHostList {
 		for _, entry := range listed.Files {
-			if isOurHostEntry(entry) && entry.Name != "" {
-				suppressedRaw, _ := json.Marshal(map[string]any{
-					"type":       providerName,
-					"suppressed": true,
-				})
-				saveReq, _ := json.Marshal(pluginapi.HostAuthSaveRequest{
-					Name: filepath.Base(entry.Name),
-					JSON: suppressedRaw,
-				})
-				_ = callHostJSON(pluginabi.MethodHostAuthSave, saveReq, nil)
+			if !isOurHostEntry(entry) || entry.AuthIndex == "" {
+				continue
+			}
+			getReq, _ := json.Marshal(pluginapi.HostAuthGetRequest{AuthIndex: entry.AuthIndex})
+			var got pluginapi.HostAuthGetResponse
+			if callHostJSON(pluginabi.MethodHostAuthGet, getReq, &got) == nil {
+				if doc, suppressed, err := decodeProjectionDoc(got.JSON); err == nil && !suppressed && doc.AccountID != "" {
+					c.vault.SyncHostDisabled(doc.AccountID, doc.ProjectionEpoch, entry.Disabled || doc.Disabled, now)
+				}
 			}
 		}
-		return
 	}
 
-	// Mode B: materialize one secret-free CPA scheduling projection per vault account.
-	activeFiles := make(map[string]struct{}, len(docs))
-	for _, doc := range docs {
+	plan, err := c.vault.PlanProjections(now)
+	if err != nil {
+		return err
+	}
+
+	var firstSaveErr error
+	suppressSet := make(map[string]struct{}, len(plan.SuppressFiles))
+	for _, f := range plan.SuppressFiles {
+		if fname := filepath.Base(strings.TrimSpace(f)); fname != "" && fname != "." {
+			suppressSet[fname] = struct{}{}
+		}
+	}
+
+	if !plan.BridgeEnabled {
+		if hasHostList {
+			for _, entry := range listed.Files {
+				if isOurHostEntry(entry) && entry.Name != "" {
+					suppressSet[filepath.Base(entry.Name)] = struct{}{}
+				}
+			}
+		}
+		for fname := range suppressSet {
+			suppressedRaw, _ := json.Marshal(map[string]any{
+				"type":             providerName,
+				"suppressed":       true,
+				"projection_epoch": plan.ProjectionEpoch,
+			})
+			saveReq, _ := json.Marshal(pluginapi.HostAuthSaveRequest{
+				Name: fname,
+				JSON: suppressedRaw,
+			})
+			if saveErr := callHostJSON(pluginabi.MethodHostAuthSave, saveReq, nil); saveErr != nil && firstSaveErr == nil {
+				firstSaveErr = saveErr
+			}
+		}
+		return firstSaveErr
+	}
+
+	// Mode B: write active projections with monotonically bumped ProjectionEpoch so CPA's fsnotify hash check always triggers!
+	activeFiles := make(map[string]struct{}, len(plan.ActiveDocs))
+	var savedFiles []string
+	for _, doc := range plan.ActiveDocs {
 		fname := ultravault.ProjectionFileName(doc.AccountID)
 		activeFiles[fname] = struct{}{}
-		rawDoc, err := json.Marshal(doc)
-		if err != nil {
+		delete(suppressSet, fname)
+		rawDoc, mErr := json.Marshal(doc)
+		if mErr != nil {
 			continue
 		}
 		saveReq, _ := json.Marshal(pluginapi.HostAuthSaveRequest{
 			Name: fname,
 			JSON: rawDoc,
 		})
-		_ = callHostJSON(pluginabi.MethodHostAuthSave, saveReq, nil)
+		if saveErr := callHostJSON(pluginabi.MethodHostAuthSave, saveReq, nil); saveErr != nil {
+			if firstSaveErr == nil {
+				firstSaveErr = saveErr
+			}
+			continue
+		}
+		savedFiles = append(savedFiles, fname)
 	}
+	c.vault.RecordProjectedFiles(savedFiles)
 
-	// Suppress any stale Mode B projection whose account was deleted from the vault.
 	if hasHostList {
 		for _, entry := range listed.Files {
 			fname := filepath.Base(entry.Name)
 			if isOurHostEntry(entry) && fname != "" && fname != "." {
 				if _, keep := activeFiles[fname]; !keep {
-					suppressedRaw, _ := json.Marshal(map[string]any{
-						"type":       providerName,
-						"suppressed": true,
-					})
-					saveReq, _ := json.Marshal(pluginapi.HostAuthSaveRequest{
-						Name: fname,
-						JSON: suppressedRaw,
-					})
-					_ = callHostJSON(pluginabi.MethodHostAuthSave, saveReq, nil)
+					suppressSet[fname] = struct{}{}
 				}
 			}
 		}
 	}
+	for fname := range suppressSet {
+		suppressedRaw, _ := json.Marshal(map[string]any{
+			"type":             providerName,
+			"suppressed":       true,
+			"projection_epoch": plan.ProjectionEpoch,
+		})
+		saveReq, _ := json.Marshal(pluginapi.HostAuthSaveRequest{
+			Name: fname,
+			JSON: suppressedRaw,
+		})
+		if saveErr := callHostJSON(pluginabi.MethodHostAuthSave, saveReq, nil); saveErr != nil && firstSaveErr == nil {
+			firstSaveErr = saveErr
+		}
+	}
+	return firstSaveErr
 }
 
 func isOurHostEntry(entry pluginapi.HostAuthFileEntry) bool {
@@ -349,7 +618,6 @@ func isOurHostEntry(entry pluginapi.HostAuthFileEntry) bool {
 	return strings.HasPrefix(strings.ToLower(filepath.Base(entry.Name)), providerName+"-")
 }
 
-// FetchAccountQuota reads Google's v1alpha:getUsagePerUserQuota through the warm Pi runtime worker.
 func (c *pluginController) FetchAccountQuota(ctx context.Context, accountID string, forceRefresh bool) ultratelemetry.AccountQuota {
 	now := clockNow()
 	accountID = strings.TrimSpace(accountID)
@@ -513,7 +781,7 @@ func (c *pluginController) StartLogin(cpaState, targetAccountID, label, note str
 				cur.Error = sanitizePublicError(saveErr.Error())
 			} else {
 				cur.Status = "completed"
-				cur.AuthURL = "" // wipe transient OAuth URL once exchange completes
+				cur.AuthURL = ""
 				cur.SavedAccount = &summary
 			}
 		}
@@ -526,7 +794,6 @@ func (c *pluginController) StartLogin(cpaState, targetAccountID, label, note str
 		}
 	}()
 
-	// Wait briefly (up to 600ms) for Pi's ModelRuntime.login to emit auth_url so the first UI response already includes it!
 	deadline := time.Now().Add(600 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		snap, ok := c.GetLoginSession(sessID)
@@ -582,7 +849,6 @@ func (c *pluginController) SubmitLoginCallback(sessionID, callbackURL string) (l
 		return loginSession{}, err
 	}
 
-	// Wait up to 8s for token exchange to finish so the UI gets immediate completion feedback.
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		snap, exists := c.GetLoginSession(sessionID)
@@ -640,7 +906,7 @@ func (c *pluginController) ImportCredential(targetAccountID, label, note, rawJSO
 	}
 	c.thoughtCache.InvalidateAccount(summary.ID)
 	c.ClearQuotaCache(summary.ID)
-	c.ScheduleProjectionReconcile()
+	_ = c.ReconcileCPAProjectionsNow()
 	return summary, nil
 }
 
@@ -677,7 +943,7 @@ func appendUniqueString(list []string, val string) []string {
 func sanitizePublicError(msg string) string {
 	msg = strings.TrimSpace(msg)
 	lower := strings.ToLower(msg)
-	for _, secret := range []string{"code=", "access_token", "refresh_token"} {
+	for _, secret := range []string{"code=", "access_token", "refresh_token", "ya29."} {
 		if strings.Contains(lower, secret) {
 			return "OAuth exchange failed; start a fresh sign-in session and try again."
 		}

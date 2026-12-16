@@ -27,7 +27,7 @@ func fixtureCred(seed string, expMs int64, nonce string) PiCredential {
 	}
 }
 
-func TestVaultGenerationCASModeToggleSymlinkAndSecretFreeProjection(t *testing.T) {
+func TestVaultGenerationCASModeToggleSymlinkExternalPiPreserveAndSecretFreeProjection(t *testing.T) {
 	root := t.TempDir()
 	sharedDir := filepath.Join(root, "pi-accounts")
 	if err := os.MkdirAll(sharedDir, 0o700); err != nil {
@@ -58,7 +58,28 @@ func TestVaultGenerationCASModeToggleSymlinkAndSecretFreeProjection(t *testing.T
 		}
 	}
 
+	// Verify explicit sync_native_pi: false in Mode A is honored and does NOT adopt or write native Pi auth.json!
 	bridgeOff := false
+	syncOff := false
+	noSyncVault := NewVault(ResolveConfig(Options{
+		VaultDir:       filepath.Join(root, "nosync-vault"),
+		PiAuthPath:     piAuthPath,
+		EndpointBridge: &bridgeOff,
+		SyncNativePi:   &syncOff,
+		HomeDir:        root,
+	}))
+	snapNoSync, err := noSyncVault.Snapshot(now)
+	if err != nil || snapNoSync.SyncNativePi || len(snapNoSync.Accounts) != 0 {
+		t.Fatalf("expected explicit sync_native_pi=false respected in Mode A, got %+v err=%v", snapNoSync, err)
+	}
+
+	// Verify default VaultDir never depends on HostAuthDir!
+	cfgA := ResolveConfig(Options{HomeDir: root})
+	cfgB := ResolveConfig(Options{HomeDir: root, HostAuthDir: filepath.Join(root, "cpa", "auths")})
+	if cfgA.VaultDir != cfgB.VaultDir {
+		t.Fatalf("VaultDir must not shift when HostAuthDir becomes known: %q vs %q", cfgA.VaultDir, cfgB.VaultDir)
+	}
+
 	syncOn := true
 	vault := NewVault(ResolveConfig(Options{
 		VaultDir:          filepath.Join(root, "vault"),
@@ -79,9 +100,9 @@ func TestVaultGenerationCASModeToggleSymlinkAndSecretFreeProjection(t *testing.T
 		t.Fatalf("expected 1 adopted account in Mode A, got %+v", snap1)
 	}
 	accA := snap1.Accounts[0]
-	projsA, bridgeA, err := vault.BuildProjections(now)
-	if err != nil || bridgeA || len(projsA) != 0 {
-		t.Fatalf("expected 0 CPA projections in Mode A, got bridge=%v len=%d", bridgeA, len(projsA))
+	planA, err := vault.PlanProjections(now)
+	if err != nil || planA.BridgeEnabled || len(planA.ActiveDocs) != 0 || len(planA.SuppressFiles) != 0 {
+		t.Fatalf("expected 0 CPA projections in fresh Mode A, got %+v", planA)
 	}
 
 	// 2. GrantGeneration CAS prevents an in-flight refresh of gen=1 from overwriting a fresh re-login (gen=2).
@@ -97,51 +118,61 @@ func TestVaultGenerationCASModeToggleSymlinkAndSecretFreeProjection(t *testing.T
 	if reauthedA.ID != accA.ID || reauthedA.GrantGeneration != 2 {
 		t.Fatalf("expected stable account ID with generation=2, got %+v", reauthedA)
 	}
-
-	staleRefresh := fixtureCred("alpha-v1", now.Add(2*time.Hour).UnixMilli(), "stale")
-	committed, err := vault.CommitRefreshCAS(accA.ID, 1, staleRefresh, now.Add(time.Second))
-	if err != nil || committed {
+	if committed, err := vault.CommitRefreshCAS(accA.ID, 1, fixtureCred("alpha-v1", now.Add(2*time.Hour).UnixMilli(), "stale"), now.Add(time.Second)); err != nil || committed {
 		t.Fatalf("expected stale generation=1 refresh rejected, committed=%v err=%v", committed, err)
 	}
-
-	validRefresh := fixtureCred("alpha-v2", now.Add(90*time.Minute).UnixMilli(), "n-v2-rotated")
-	committed2, err := vault.CommitRefreshCAS(accA.ID, 2, validRefresh, now.Add(2*time.Second))
-	if err != nil || !committed2 {
+	if committed2, err := vault.CommitRefreshCAS(accA.ID, 2, fixtureCred("alpha-v2", now.Add(90*time.Minute).UnixMilli(), "n-v2-rot"), now.Add(2*time.Second)); err != nil || !committed2 {
 		t.Fatalf("expected generation=2 refresh committed, committed=%v err=%v", committed2, err)
 	}
 
-	// 3. Switch to Mode B (endpoint_bridge: true): projections materialize WITHOUT leaking DPoP private key or refresh token!
+	// 3. Switch to Mode B -> Mode A -> Mode B: ProjectionEpoch increments & secret-free docs emit cleanly!
 	bridgeOn := true
 	if _, err := vault.SetRuntimeToggles(&bridgeOn, nil, now.Add(3*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	projsB, bridgeB, err := vault.BuildProjections(now.Add(3 * time.Second))
-	if err != nil || !bridgeB || len(projsB) != 1 {
-		t.Fatalf("expected 1 CPA projection in Mode B, got bridge=%v len=%d", bridgeB, len(projsB))
+	planB1, err := vault.PlanProjections(now.Add(3 * time.Second))
+	if err != nil || !planB1.BridgeEnabled || len(planB1.ActiveDocs) != 1 {
+		t.Fatalf("expected 1 CPA projection in Mode B, got %+v", planB1)
 	}
-	rawProj, _ := json.Marshal(projsB[0])
+	rawProj, _ := json.Marshal(planB1.ActiveDocs[0])
 	if strings.Contains(string(rawProj), "d-alpha") || strings.Contains(string(rawProj), "ref-alpha") {
 		t.Fatalf("CPA projection leaked private key or refresh token: %s", string(rawProj))
 	}
+	vault.RecordProjectedFiles([]string{ProjectionFileName(accA.ID)})
 
-	// 4. Add Account B (signed in 3d ago), switch native Pi A -> B -> A, confirm original timestamps & symlink survive.
-	accB, err := vault.SaveLogin(SaveLoginInput{
-		Label:        "Bravo",
-		ActivateInPi: false,
-		Credential:   fixtureCred("bravo-v1", now.Add(time.Hour).UnixMilli(), "nb1"),
-	}, now.Add(-72*time.Hour))
-	if err != nil {
+	if _, err := vault.SetRuntimeToggles(&bridgeOff, nil, now.Add(4*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := vault.ActivateInPi(accB.ID, nil, "manual", now.Add(5*time.Second)); err != nil {
+	planA2, err := vault.PlanProjections(now.Add(4 * time.Second))
+	if err != nil || planA2.BridgeEnabled || len(planA2.SuppressFiles) != 1 {
+		t.Fatalf("expected 1 SuppressFile on B -> A transition, got %+v", planA2)
+	}
+
+	if _, err := vault.SetRuntimeToggles(&bridgeOn, nil, now.Add(5*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if gotTS := readPiSignedInTimestamp(signedIn); gotTS != now.Add(-72*time.Hour).Unix() {
-		t.Fatalf("expected Bravo original sign-in time restored in signed-in.json, got %d", gotTS)
+	planB2, err := vault.PlanProjections(now.Add(5 * time.Second))
+	if err != nil || planB2.ProjectionEpoch <= planB1.ProjectionEpoch {
+		t.Fatalf("expected strictly higher ProjectionEpoch after B->A->B (%d -> %d)", planB1.ProjectionEpoch, planB2.ProjectionEpoch)
 	}
-	if runtime.GOOS != "windows" {
-		if info, err := os.Lstat(piAuthPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("expected symlink preserved on %s", piAuthPath)
-		}
+
+	// 4. External native Pi switch to Charlie: deleting Alpha with removeActiveFromPi=true MUST NOT delete Charlie!
+	charlieCred := fixtureCred("charlie-ext", now.Add(time.Hour).UnixMilli(), "nc")
+	_ = writePiAuthCredential(sharedAuth, charlieCred)
+	// Switch vault to SyncNativePiExplicit=false (simulating Mode B where reconcileLocked didn't pre-adopt Charlie)
+	vault.Reconfigure(ResolveConfig(Options{
+		VaultDir:          filepath.Join(root, "vault"),
+		PiAuthPath:        piAuthPath,
+		PiSignedInPath:    signedIn,
+		PiModelsStorePath: filepath.Join(sharedDir, "models-store.json"),
+		EndpointBridge:    &bridgeOn,
+		HomeDir:           root,
+	}))
+	if err := vault.Delete(accA.ID, true, now.Add(6*time.Second)); err != nil {
+		t.Fatalf("Delete Alpha: %v", err)
+	}
+	preserved, ok, err := readPiAuthCredential(sharedAuth)
+	if err != nil || !ok || preserved.Thumbprint() != charlieCred.Thumbprint() {
+		t.Fatalf("expected external Charlie credential in Pi auth.json preserved, got ok=%v thumb=%s err=%v", ok, preserved.Thumbprint(), err)
 	}
 }

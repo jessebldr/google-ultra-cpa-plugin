@@ -40,6 +40,7 @@ type Status struct {
 	Source        string         `json:"source,omitempty"`
 	PackageDir    string         `json:"package_dir,omitempty"`
 	PiVersion     string         `json:"pi_version,omitempty"`
+	Revision      int64          `json:"revision,omitempty"`
 	NodePath      string         `json:"node_path,omitempty"`
 	NodeVersion   string         `json:"node_version,omitempty"`
 	NodeSupported bool           `json:"node_supported"`
@@ -140,6 +141,7 @@ func (m *Manager) Detect(ctx context.Context) Status {
 				st.Source = cand.source
 				st.PackageDir = cand.dir
 				st.PiVersion = prevProbe.version
+				st.Revision = prevProbe.mtimeNs
 				st.Models = append([]CatalogModel(nil), prevProbe.models...)
 				st.BunBinaryOnly = false
 				return st
@@ -173,6 +175,7 @@ func (m *Manager) Detect(ctx context.Context) Status {
 		st.Source = cand.source
 		st.PackageDir = cand.dir
 		st.PiVersion = ver
+		st.Revision = info.ModTime().UnixNano()
 		st.Models = models
 		st.BunBinaryOnly = false
 		st.Diagnostic = ""
@@ -304,8 +307,17 @@ func (m *Manager) Install(ctx context.Context, versionOverride string) (Status, 
 	m.mu.Unlock()
 
 	finalStatus := m.Detect(ctx)
-	if !finalStatus.Ready {
-		return finalStatus, errors.New(finalStatus.Diagnostic)
+	if !finalStatus.Ready || filepath.Clean(finalStatus.PackageDir) != filepath.Clean(filepath.Join(currentDir, "node_modules", "@earendil-works", "pi-coding-agent")) {
+		if !finalStatus.Ready {
+			_ = os.RemoveAll(currentDir)
+			if hadCurrent {
+				_ = os.Rename(previousDir, currentDir)
+			}
+			m.mu.Lock()
+			m.lastProbe = cachedProbe{}
+			m.mu.Unlock()
+			return m.Detect(ctx), errors.New(finalStatus.Diagnostic)
+		}
 	}
 	return finalStatus, nil
 }
@@ -721,15 +733,23 @@ func expandOptPath(raw, home string) string {
 	if raw == "" {
 		return ""
 	}
-	if raw == "~" {
-		return home
-	}
-	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+	var out string
+	switch {
+	case raw == "~":
+		out = home
+	case strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`):
 		if home != "" {
-			return filepath.Join(home, raw[2:])
+			out = filepath.Join(home, raw[2:])
+		} else {
+			out = raw
 		}
+	default:
+		out = raw
 	}
-	return filepath.Clean(raw)
+	if abs, err := filepath.Abs(out); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(out)
 }
 
 func exeName(base string) string {

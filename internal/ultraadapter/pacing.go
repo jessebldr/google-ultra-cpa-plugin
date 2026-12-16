@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const minAllowanceRetrySeconds = 300
+
 // Pacer enforces per-account minimum and jittered intervals between upstream requests.
 type Pacer struct {
 	mu      sync.Mutex
@@ -82,13 +84,18 @@ func (p *Pacer) WaitTurn(ctx context.Context, accountID string) error {
 // FailureClassification categorizes an upstream Google AI Ultra / Pi runtime failure for CPA failover and vault cooling.
 type FailureClassification struct {
 	HTTPStatus       int
-	Kind             string // "bad_request", "auth", "monthly_quota", "rate_limit", "upstream"
+	Kind             string // "bad_request", "not_on_plan", "auth", "monthly_quota", "rate_limit", "upstream"
 	Message          string
 	RetryAfter       time.Duration
 	ParkAccountUntil time.Time
 }
 
-var resetOnDatePattern = regexp.MustCompile(`(?i)resets?\s+on\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})`)
+var (
+	allowanceReachedRe   = regexp.MustCompile(`(?i)reached\s+(?:your\s+monthly|today's)\s+.*?(?:allowance|limit)`)
+	allowanceSanitizedRe = regexp.MustCompile(`(?i)rate\s+limit\s+exceeded(?:\s+for\s+model\s+\S+)?\s*\((?:limit:\s*([1-9]\d*)\s+)?(?:tokens|requests|usage|allowance)\s+per\s+(?:month|day)\)`)
+	zeroLimitRe          = regexp.MustCompile(`(?i)rate\s+limit\s+exceeded(?:\s+for\s+model\s+\S+)?\s*\(limit:\s*0\s+`)
+	resetOnDatePattern   = regexp.MustCompile(`(?i)resets?\s+on\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})`)
+)
 
 func ClassifyFailure(upstreamStatus int, headers map[string]string, errMsg string, now time.Time) FailureClassification {
 	now = now.UTC()
@@ -96,34 +103,58 @@ func ClassifyFailure(upstreamStatus int, headers map[string]string, errMsg strin
 	lower := strings.ToLower(msg)
 	retryAfter := parseRetryAfter(headers, now)
 
-	isAllowance := strings.Contains(lower, "monthly usage allowance") ||
-		strings.Contains(lower, "allowance reached") ||
-		strings.Contains(lower, "quota exceeded for quota metric") ||
-		(upstreamStatus == http.StatusPaymentRequired)
+	// 1. Model or feature not included in the Google AI Ultra plan (non-retryable).
+	if strings.Contains(lower, "is not available on the google ai ultra plan") ||
+		zeroLimitRe.MatchString(msg) ||
+		(strings.Contains(lower, "please upgrade your tier") && !strings.Contains(lower, "please retry in") && retryAfter == 0) {
+		st := upstreamStatus
+		if st < 400 {
+			st = http.StatusBadRequest
+		}
+		return FailureClassification{
+			HTTPStatus: st,
+			Kind:       "not_on_plan",
+			Message:    firstNonEmptyStr(msg, "Model is not available on the Google AI Ultra plan"),
+		}
+	}
+
+	// 2. Monthly or daily Google AI Ultra plan allowance exhausted across all plan models on this account.
+	isAllowance := allowanceReachedRe.MatchString(msg) ||
+		allowanceSanitizedRe.MatchString(msg) ||
+		strings.Contains(lower, "monthly google ai ultra allowance reached") ||
+		strings.Contains(lower, "monthly usage allowance") ||
+		(upstreamStatus == http.StatusTooManyRequests && retryAfter >= minAllowanceRetrySeconds*time.Second)
 
 	if isAllowance {
 		resetAt := parseAllowanceReset(msg, now)
 		if resetAt.IsZero() {
-			if retryAfter > 0 {
+			if retryAfter >= minAllowanceRetrySeconds*time.Second {
 				resetAt = now.Add(retryAfter)
 			} else {
-				resetAt = now.Add(time.Hour)
+				resetAt = nextPacificMonthReset(now)
 			}
+		}
+		wait := resetAt.Sub(now)
+		if retryAfter > wait {
+			wait = retryAfter
 		}
 		return FailureClassification{
 			HTTPStatus:       http.StatusTooManyRequests,
 			Kind:             "monthly_quota",
 			Message:          firstNonEmptyStr(msg, "Google AI Ultra monthly allowance exhausted on this account"),
-			RetryAfter:       max(retryAfter, resetAt.Sub(now)),
+			RetryAfter:       max(time.Minute, wait),
 			ParkAccountUntil: resetAt,
 		}
 	}
 
-	if upstreamStatus == http.StatusUnauthorized || upstreamStatus == http.StatusForbidden ||
+	// 3. Authentication / plan eligibility rejection.
+	if upstreamStatus == http.StatusUnauthorized || upstreamStatus == http.StatusPaymentRequired || upstreamStatus == http.StatusForbidden ||
+		strings.Contains(lower, "run /login to sign in again") ||
+		strings.Contains(lower, "does not have an eligible google ai ultra plan") ||
 		strings.Contains(lower, "re-authenticate") || strings.Contains(lower, "sign in again") ||
 		strings.Contains(lower, "invalid_grant") || strings.Contains(lower, "unauthenticated") {
 		status := upstreamStatus
-		if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		if status != http.StatusUnauthorized && status != http.StatusForbidden && status != http.StatusPaymentRequired {
 			status = http.StatusUnauthorized
 		}
 		return FailureClassification{
@@ -133,6 +164,7 @@ func ClassifyFailure(upstreamStatus int, headers map[string]string, errMsg strin
 		}
 	}
 
+	// 4. Per-minute / burst 429 rate limit.
 	if upstreamStatus == http.StatusTooManyRequests || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "429") {
 		wait := retryAfter
 		if wait <= 0 {
@@ -182,20 +214,39 @@ func parseRetryAfter(headers map[string]string, now time.Time) time.Duration {
 	return 0
 }
 
+func pacificLocation() *time.Location {
+	if loc, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+		return loc
+	}
+	return time.FixedZone("PST", -8*3600)
+}
+
 func parseAllowanceReset(msg string, now time.Time) time.Time {
 	m := resetOnDatePattern.FindStringSubmatch(msg)
 	if len(m) < 2 {
 		return time.Time{}
 	}
+	loc := pacificLocation()
 	for _, layout := range []string{"Jan 2, 2006", "January 2, 2006"} {
-		if t, err := time.Parse(layout, strings.TrimSpace(m[1])); err == nil {
-			cand := t.UTC().Add(8 * time.Hour) // Pacific midnight
+		if parsed, err := time.ParseInLocation(layout, strings.TrimSpace(m[1]), loc); err == nil {
+			cand := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, loc).UTC()
 			if cand.After(now) {
 				return cand
 			}
 		}
 	}
 	return time.Time{}
+}
+
+func nextPacificMonthReset(now time.Time) time.Time {
+	loc := pacificLocation()
+	local := now.In(loc)
+	y, m := local.Year(), local.Month()+1
+	if m > 12 {
+		y++
+		m = 1
+	}
+	return time.Date(y, m, 1, 0, 0, 0, 0, loc).UTC()
 }
 
 func firstNonEmptyStr(vals ...string) string {

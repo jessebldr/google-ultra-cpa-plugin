@@ -33,6 +33,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.19.0"
+      - name: Install official Pi runtime for integration tests
+        shell: pwsh
+        run: |
+          $piRoot = Join-Path $RUNNER_TEMP "pi-test-runtime"
+          New-Item -ItemType Directory -Force -Path $piRoot | Out-Null
+          Push-Location $piRoot
+          npm init -y | Out-Null
+          npm install --no-audit --no-fund --save-exact "@earendil-works/pi-coding-agent@1.10.0"
+          Pop-Location
+          $binDir = Join-Path $piRoot "node_modules/.bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
       - run: go test -count=1 ./...
       - run: go vet ./...
       - name: Run race detector on Unix
@@ -49,6 +60,8 @@ jobs:
             'GOCSPX-[A-Za-z0-9_-]+',
             '[0-9]{10,}-[A-Za-z0-9_]+\.apps\.googleusercontent\.com',
             'PI_GOOGLE_AI_ULTRA_CLIENT',
+            'shopiflame',
+            '/home/jesse',
             '(?i)(refresh[_-]?token|client[_-]?secret|access[_-]?token)\s*[=:]\s*["'']?[A-Za-z0-9_./+=-]{40,}'
           )
           $trackedFiles = git ls-files | Where-Object { $_ -ne 'go.sum' -and $_ -ne '.github/workflows/google-ultra-plugin.yml' -and (Test-Path -LiteralPath $_) }

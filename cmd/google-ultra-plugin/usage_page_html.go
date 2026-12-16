@@ -193,8 +193,8 @@ func renderUsageDashboardHTML(d dashboardViewData) string {
 
 	var b strings.Builder
 
-	// 1. Topbar
-	b.WriteString(`<div class="topbar">`)
+	// 1. Topbar (carry data-sync-pi so client modal sets native Pi checkbox default accurately)
+	fmt.Fprintf(&b, `<div class="topbar" data-sync-pi="%t">`, d.Snapshot.SyncNativePi)
 	b.WriteString(`<div class="brand">`)
 	fmt.Fprintf(&b, `<img class="brand-logo" src="%s" alt="Google Ultra">`, html.EscapeString(pluginLogoDataURI()))
 	b.WriteString(`<div><div class="title-row">`)

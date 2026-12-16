@@ -524,6 +524,11 @@ const shellClientScript = `
     var showImport = mode === 'import';
     if (oauthPane) oauthPane.hidden = showImport;
     if (importPane) importPane.hidden = !showImport;
+    var actPiChk = document.getElementById('gu-login-active-pi');
+    var topbarEl = document.querySelector('.topbar[data-sync-pi]');
+    if (actPiChk) {
+      actPiChk.checked = topbarEl ? topbarEl.getAttribute('data-sync-pi') === 'true' : false;
+    }
     var tOauth0 = document.querySelector('[data-act="tab-oauth"]');
     var tImport0 = document.querySelector('[data-act="tab-import"]');
     if (tOauth0) tOauth0.classList.toggle('active', !showImport);
@@ -800,7 +805,7 @@ const shellBodyHTML = `
       </div>
     </div>
     <label class="check-row">
-      <input id="gu-login-active-pi" type="checkbox" checked>
+      <input id="gu-login-active-pi" type="checkbox">
       <span>Set as active account in local Pi <code>auth.json</code></span>
     </label>
 

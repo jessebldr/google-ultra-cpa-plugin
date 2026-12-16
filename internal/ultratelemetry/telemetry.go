@@ -3,8 +3,8 @@ package ultratelemetry
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"io"
 	"io/fs"
 	"math"
@@ -183,11 +183,14 @@ type usageEvent struct {
 }
 
 type tailedFile struct {
-	size      int64
-	mtimeNs   int64
-	offset    int64
-	remainder []byte
-	events    []usageEvent
+	size                int64
+	mtimeNs             int64
+	offset              int64
+	headLen             int
+	headHash            [32]byte
+	discardingOversized bool
+	remainder           []byte
+	events              []usageEvent
 }
 
 // Collector tracks Mode B bridge calls and incrementally tails local Pi .jsonl session logs.
@@ -224,8 +227,16 @@ func (c *Collector) RecordBridgeCall(
 		return
 	}
 	now = now.UTC()
+	inTok = max(0, inTok)
+	cachedTok = max(0, cachedTok)
+	if cachedTok > inTok {
+		inTok = cachedTok
+	}
+	outTok = max(0, outTok)
+	thoughtTok = max(0, thoughtTok)
 	if totalTok <= 0 {
-		totalTok = inTok + cachedTok + outTok + thoughtTok
+		// Google's total_input_tokens already includes total_cached_tokens.
+		totalTok = inTok + outTok + thoughtTok
 	}
 	var resetMs int64
 	if !resetUntil.IsZero() {
@@ -478,6 +489,9 @@ func pacificBillingMonthStart(now time.Time) time.Time {
 
 func (c *Collector) refreshPiFilesLocked(now time.Time) {
 	if len(c.globs) == 0 {
+		if len(c.piFiles) > 0 {
+			c.piFiles = make(map[string]*tailedFile)
+		}
 		return
 	}
 	cutoffTime := now.Add(-maxRetentionAge)
@@ -518,12 +532,22 @@ func tailPiSessionFile(path string, info os.FileInfo, tf *tailedFile, cutoffMs i
 	}
 	defer f.Close()
 
-	if tf.offset > 0 {
-		if _, err := f.Seek(tf.offset, io.SeekStart); err != nil {
-			tf.offset = 0
-			tf.remainder = nil
-			tf.events = nil
+	// Verify the leading 256-byte header fingerprint so in-place file replacement (even at equal/larger size) resets offset to 0.
+	var hdrBuf [256]byte
+	hdrN, _ := io.ReadFull(f, hdrBuf[:])
+	if tf.headLen > 0 {
+		if hdrN < tf.headLen || sha256.Sum256(hdrBuf[:tf.headLen]) != tf.headHash {
+			*tf = tailedFile{}
 		}
+	}
+	if tf.headLen == 0 && hdrN > 0 {
+		tf.headLen = hdrN
+		tf.headHash = sha256.Sum256(hdrBuf[:hdrN])
+	}
+
+	if _, err := f.Seek(tf.offset, io.SeekStart); err != nil {
+		*tf = tailedFile{}
+		_, _ = f.Seek(0, io.SeekStart)
 	}
 
 	reader := bufio.NewReaderSize(f, 64*1024)
@@ -533,29 +557,33 @@ func tailPiSessionFile(path string, info os.FileInfo, tf *tailedFile, cutoffMs i
 		if len(chunk) > 0 {
 			pos += int64(len(chunk))
 			if chunk[len(chunk)-1] != '\n' {
-				// Partial trailing line: hold in remainder without advancing past newline completion.
-				if len(tf.remainder)+len(chunk) <= maxRemainderByte {
-					tf.remainder = append(tf.remainder, chunk...)
-				} else {
-					tf.remainder = nil
+				if !tf.discardingOversized {
+					if len(tf.remainder)+len(chunk) <= maxRemainderByte {
+						tf.remainder = append(tf.remainder, chunk...)
+					} else {
+						tf.remainder = nil
+						tf.discardingOversized = true
+					}
 				}
 			} else {
-				var line []byte
-				if len(tf.remainder) > 0 {
-					line = append(tf.remainder, chunk...)
+				if tf.discardingOversized {
+					tf.discardingOversized = false
 					tf.remainder = nil
 				} else {
-					line = chunk
-				}
-				if ev, ok := parsePiSessionLine(line, cutoffMs); ok {
-					tf.events = append(tf.events, ev)
+					var line []byte
+					if len(tf.remainder) > 0 {
+						line = append(tf.remainder, chunk...)
+						tf.remainder = nil
+					} else {
+						line = chunk
+					}
+					if ev, ok := parsePiSessionLine(line, cutoffMs); ok {
+						tf.events = append(tf.events, ev)
+					}
 				}
 			}
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
 			break
 		}
 	}
@@ -564,7 +592,10 @@ func tailPiSessionFile(path string, info os.FileInfo, tf *tailedFile, cutoffMs i
 	tf.mtimeNs = info.ModTime().UnixNano()
 }
 
-var piResetOnPattern = regexp.MustCompile(`(?i)resets?\s+on\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})`)
+var (
+	piAllowanceRe    = regexp.MustCompile(`(?i)reached\s+(?:your\s+monthly|today's)\s+.*?(?:allowance|limit)`)
+	piResetOnPattern = regexp.MustCompile(`(?i)resets?\s+on\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})`)
+)
 
 func parsePiSessionLine(line []byte, cutoffMs int64) (usageEvent, bool) {
 	if !bytes.Contains(line, []byte(ultravault.PiProviderID)) {
@@ -606,14 +637,17 @@ func parsePiSessionLine(line []byte, cutoffMs int64) (usageEvent, bool) {
 		return usageEvent{}, false
 	}
 
-	// Note: Pi's google-interactions.js sets usage.output = raw_output + thought and usage.reasoning = thought.
+	// Pi's google-interactions.js sets usage.input = total_input - cached, usage.cacheRead = cached,
+	// usage.output = raw_output + thought, and usage.reasoning = thought.
+	// Normalize inputTokens = uncached_input + cached so Bridge and Pi Direct share identical Input (Cached) totals.
 	thought := max(0, entry.Message.Usage.Reasoning)
 	rawOut := max(0, entry.Message.Usage.Output-thought)
-	inTok := max(0, entry.Message.Usage.Input)
+	uncachedIn := max(0, entry.Message.Usage.Input)
 	cached := max(0, entry.Message.Usage.CacheRead)
+	totalIn := uncachedIn + cached
 	tot := entry.Message.Usage.TotalTokens
 	if tot <= 0 {
-		tot = inTok + cached + rawOut + thought
+		tot = totalIn + rawOut + thought
 	}
 
 	errKind := ""
@@ -622,12 +656,16 @@ func parsePiSessionLine(line []byte, cutoffMs int64) (usageEvent, bool) {
 	if entry.Message.StopReason == "error" || errMsg != "" {
 		lower := strings.ToLower(errMsg)
 		switch {
-		case strings.Contains(lower, "monthly usage allowance") || strings.Contains(lower, "allowance reached"):
+		case piAllowanceRe.MatchString(errMsg) || strings.Contains(lower, "monthly google ai ultra allowance reached") || strings.Contains(lower, "monthly usage allowance") || strings.Contains(lower, "allowance reached"):
 			errKind = "monthly_quota"
 			if m := piResetOnPattern.FindStringSubmatch(errMsg); len(m) >= 2 {
+				loc, locErr := time.LoadLocation("America/Los_Angeles")
+				if locErr != nil {
+					loc = time.FixedZone("PST", -8*3600)
+				}
 				for _, layout := range []string{"Jan 2, 2006", "January 2, 2006"} {
-					if t, err := time.Parse(layout, strings.TrimSpace(m[1])); err == nil {
-						resetMs = t.UTC().Add(8 * time.Hour).UnixMilli()
+					if t, err := time.ParseInLocation(layout, strings.TrimSpace(m[1]), loc); err == nil {
+						resetMs = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc).UTC().UnixMilli()
 						break
 					}
 				}
@@ -648,7 +686,7 @@ func parsePiSessionLine(line []byte, cutoffMs int64) (usageEvent, bool) {
 		tsMs:          tsMs,
 		source:        "pi",
 		model:         strings.TrimSpace(entry.Message.Model),
-		inputTokens:   inTok,
+		inputTokens:   totalIn,
 		cachedTokens:  cached,
 		outputTokens:  rawOut,
 		thoughtTokens: thought,

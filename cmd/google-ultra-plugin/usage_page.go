@@ -182,7 +182,10 @@ func handleActionRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 			return jsonErrorResponse(http.StatusBadRequest, err.Error())
 		}
 		if payload.EndpointBridge != nil {
-			ctrl.ReconcileCPAProjectionsNow()
+			ctrl.rotateBridgeEpoch(*payload.EndpointBridge, false)
+			if err := ctrl.ReconcileCPAProjectionsNow(); err != nil {
+				return jsonErrorResponse(http.StatusBadGateway, "reconcile CPA projections: "+err.Error())
+			}
 		}
 		return marshalJSONResp(snap)
 
@@ -247,16 +250,20 @@ func handleActionRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		if err != nil {
 			return jsonErrorResponse(http.StatusBadRequest, err.Error())
 		}
-		ctrl.ScheduleProjectionReconcile()
+		if payload.Disabled != nil && *payload.Disabled {
+			ctrl.InvalidateInFlightForAccountChange()
+		}
+		_ = ctrl.ReconcileCPAProjectionsNow()
 		return marshalJSONResp(acc)
 
 	case "delete_account":
 		if err := ctrl.vault.Delete(payload.AccountID, payload.RemoveActiveFromPi, now); err != nil {
 			return jsonErrorResponse(http.StatusBadRequest, err.Error())
 		}
+		ctrl.InvalidateInFlightForAccountChange()
 		ctrl.thoughtCache.InvalidateAccount(payload.AccountID)
 		ctrl.ClearQuotaCache(payload.AccountID)
-		ctrl.ReconcileCPAProjectionsNow()
+		_ = ctrl.ReconcileCPAProjectionsNow()
 		return marshalJSONResp(map[string]any{"deleted": true})
 
 	default:

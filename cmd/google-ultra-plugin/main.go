@@ -299,18 +299,19 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	}
 }
 
-func buildPluginRegistration(endpointBridge bool) registration {
+// buildPluginRegistration keeps the Interactions executor adapter registered across both Mode A and Mode B
+// so UI and YAML A <-> B transitions never orphan CPA's executor router, while Mode A independently enforces
+// 0 AuthParse records, 0 ModelForAuth models, and HTTP 403 on all executor.* entrypoints.
+func buildPluginRegistration(_ bool) registration {
 	caps := registrationCapabilities{
-		ModelProvider: true,
-		AuthProvider:  true,
-		ManagementAPI: true,
-		QuotaProvider: true,
-		Executor:      endpointBridge,
-	}
-	if endpointBridge {
-		caps.ExecutorModelScope = pluginapi.ExecutorModelScopeOAuth
-		caps.ExecutorInputFormats = []string{"interactions"}
-		caps.ExecutorOutputFormats = []string{"interactions"}
+		ModelProvider:         true,
+		AuthProvider:          true,
+		ManagementAPI:         true,
+		QuotaProvider:         true,
+		Executor:              true,
+		ExecutorModelScope:    pluginapi.ExecutorModelScopeOAuth,
+		ExecutorInputFormats:  []string{"interactions"},
+		ExecutorOutputFormats: []string{"interactions"},
 	}
 	return registration{
 		SchemaVersion: pluginabi.SchemaVersion,

@@ -55,7 +55,7 @@ func TestModeTransitionsProjectionsExecutionQuotaUIAndPanicContainment(t *testin
 	ctrl = newPluginController()
 	defer ctrl.QuiesceAndStop()
 
-	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	clockNow = func() time.Time { return now }
 	defer func() { clockNow = func() time.Time { return time.Now().UTC() } }()
 
@@ -168,8 +168,8 @@ plugins:
 		t.Fatalf("register Mode A: %v", err)
 	}
 	regA := decodeOK[registration](t, rawRegA)
-	if regA.Capabilities.Executor || !regA.Capabilities.ModelProvider {
-		t.Fatalf("expected Mode A Executor=false ModelProvider=true, got %+v", regA.Capabilities)
+	if !regA.Capabilities.Executor || !regA.Capabilities.ModelProvider {
+		t.Fatalf("expected permanent Interactions Executor=true and ModelProvider=true (with Mode A gating auth/models/exec), got %+v", regA.Capabilities)
 	}
 
 	// Import an account via Management API in Mode A -> ZERO CPA AuthFiles created!
@@ -195,7 +195,7 @@ plugins:
 	var savedSummary ultravault.AccountSummary
 	_ = json.Unmarshal(impResp.Body, &savedSummary)
 
-	ctrl.ReconcileCPAProjectionsNow()
+	_ = ctrl.ReconcileCPAProjectionsNow()
 	hostMu.Lock()
 	cpaCountModeA := len(activeCPAAuths)
 	fileCountModeA := len(hostFiles)
@@ -211,10 +211,14 @@ plugins:
 		t.Fatalf("expected HTTP 403 in Mode A, got %+v", toEnvelopeError(execErr))
 	}
 
-	// Invalid reconfigure must be rejected without corrupting active settings!
+	// Invalid reconfigure (negative interval or non-loopback endpoint override) must be rejected!
 	badCfg, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte(`min_token_interval: "-5s"`)})
 	if _, badErr := callHandler(pluginabi.MethodPluginReconfigure, badCfg); badErr == nil {
 		t.Fatalf("expected negative min_token_interval reconfigure to be rejected")
+	}
+	badURLCfg, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte(`quota_endpoint_override: "https://evil.example.com/quota"`)})
+	if _, badErr := callHandler(pluginabi.MethodPluginReconfigure, badURLCfg); badErr == nil {
+		t.Fatalf("expected non-loopback quota_endpoint_override to be rejected")
 	}
 
 	// 2. Reconfigure to Mode B (endpoint_bridge: true) -> Executor=true, 5 models published, secret-free projection created!
@@ -228,7 +232,7 @@ plugins:
 		t.Fatalf("unexpected Mode B capabilities: %+v", regB.Capabilities)
 	}
 
-	ctrl.ReconcileCPAProjectionsNow()
+	_ = ctrl.ReconcileCPAProjectionsNow()
 	hostMu.Lock()
 	cpaCountModeB := len(activeCPAAuths)
 	var projAuth pluginapi.AuthData

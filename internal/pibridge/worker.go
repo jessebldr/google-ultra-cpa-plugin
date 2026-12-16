@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,7 +72,6 @@ type QuotaHTTPResult struct {
 	Body   string `json:"body"`
 }
 
-// LoginNotifyPayload mirrors OAuthInteractionEvent from Pi's ModelRuntime.login.
 type LoginNotifyPayload struct {
 	Type        string `json:"type"`
 	URL         string `json:"url,omitempty"`
@@ -79,15 +79,18 @@ type LoginNotifyPayload struct {
 	Message     string `json:"message,omitempty"`
 }
 
-// LoginPromptPayload mirrors OAuthPromptRequest from Pi's ModelRuntime.login.
 type LoginPromptPayload struct {
 	Message     string `json:"message,omitempty"`
 	Placeholder string `json:"placeholder,omitempty"`
 }
 
+const perCallEventQueueCap = 2048
+
 type pendingCall struct {
-	events chan wireEnvelope
-	done   chan wireEnvelope
+	events     chan wireEnvelope
+	done       chan wireEnvelope
+	overflowed atomic.Bool
+	abortSent  atomic.Bool
 }
 
 // Worker supervises one persistent warm Node.js sidecar process bound to one proxy policy.
@@ -118,11 +121,22 @@ type Worker struct {
 }
 
 func startWorker(ctx context.Context, nodePath, pkgDir, proxyURL, scratchDir string, onCommit CredCommitFunc) (*Worker, error) {
-	if strings.TrimSpace(nodePath) == "" || strings.TrimSpace(pkgDir) == "" {
+	nodePath = strings.TrimSpace(nodePath)
+	pkgDir = strings.TrimSpace(pkgDir)
+	if nodePath == "" || pkgDir == "" {
 		return nil, errors.New("Node.js and @earendil-works/pi-coding-agent paths are required")
 	}
-	if scratchDir == "" {
+	if absNode, err := filepath.Abs(nodePath); err == nil {
+		nodePath = absNode
+	}
+	if absPkg, err := filepath.Abs(pkgDir); err == nil {
+		pkgDir = absPkg
+	}
+	if strings.TrimSpace(scratchDir) == "" {
 		scratchDir = os.TempDir()
+	}
+	if absScratch, err := filepath.Abs(scratchDir); err == nil {
+		scratchDir = absScratch
 	}
 	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create bridge scratch dir: %w", err)
@@ -131,7 +145,10 @@ func startWorker(ctx context.Context, nodePath, pkgDir, proxyURL, scratchDir str
 	if err != nil {
 		return nil, fmt.Errorf("create worker script: %w", err)
 	}
-	scriptPath := scriptFile.Name()
+	scriptPath, err := filepath.Abs(scriptFile.Name())
+	if err != nil {
+		scriptPath = scriptFile.Name()
+	}
 	if err := scriptFile.Chmod(0o600); err != nil {
 		_ = scriptFile.Close()
 		_ = os.Remove(scriptPath)
@@ -149,6 +166,8 @@ func startWorker(ctx context.Context, nodePath, pkgDir, proxyURL, scratchDir str
 
 	cmd := exec.Command(nodePath, scriptPath)
 	cmd.Dir = filepath.Dir(pkgDir)
+	cmd.Env = buildCleanWorkerEnv(proxyURL)
+
 	preClean, err := configureChildProcess(cmd)
 	if err != nil {
 		_ = os.Remove(scriptPath)
@@ -183,7 +202,15 @@ func startWorker(ctx context.Context, nodePath, pkgDir, proxyURL, scratchDir str
 		_ = os.Remove(scriptPath)
 		return nil, fmt.Errorf("start Pi Node sidecar: %w", err)
 	}
-	jobClean, _ := postStartChildProcess(cmd)
+	jobClean, jobErr := postStartChildProcess(cmd)
+	if jobErr != nil {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		preClean()
+		_ = os.Remove(scriptPath)
+		return nil, jobErr
+	}
 
 	w := &Worker{
 		nodePath:   nodePath,
@@ -213,11 +240,40 @@ func startWorker(ctx context.Context, nodePath, pkgDir, proxyURL, scratchDir str
 		"proxy_url": proxyURL,
 	}, nil, &initRes)
 	if err != nil {
-		_ = w.Close(2 * time.Second)
+		_ = w.Close(3 * time.Second)
 		return nil, fmt.Errorf("initialize Pi sidecar worker: %w", err)
 	}
 	w.info = initRes
 	return w, nil
+}
+
+// buildCleanWorkerEnv strips ambient proxy environment variables so Pi's ??= proxy assignment
+// honors the explicit plugin/account proxy policy rather than a stray shell environment variable.
+func buildCleanWorkerEnv(proxyURL string) []string {
+	proxyURL = strings.TrimSpace(proxyURL)
+	base := os.Environ()
+	out := make([]string, 0, len(base)+4)
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(k)) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "NO_PROXY=127.0.0.1,localhost,::1", "no_proxy=127.0.0.1,localhost,::1")
+	if proxyURL != "" {
+		out = append(out,
+			"HTTPS_PROXY="+proxyURL,
+			"https_proxy="+proxyURL,
+			"HTTP_PROXY="+proxyURL,
+			"http_proxy="+proxyURL,
+		)
+	}
+	return out
 }
 
 func (w *Worker) Info() InitInfo {
@@ -322,12 +378,18 @@ func (w *Worker) CancelLogin(ctx context.Context, sessionID string) error {
 	}, nil, &ack)
 }
 
+// Close settles in-flight Pi credential refreshes via the shutdown RPC before closing stdin.
+// Pi's upstream token refresh timeout is 15s, so timeout defaults to 16s when unset.
 func (w *Worker) Close(timeout time.Duration) error {
 	if timeout <= 0 {
-		timeout = 3 * time.Second
+		timeout = 16 * time.Second
+	}
+	rpcBudget := timeout
+	if rpcBudget > 16*time.Second {
+		rpcBudget = 16 * time.Second
 	}
 	if w.Alive() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), min(timeout, 2*time.Second))
+		shutCtx, cancel := context.WithTimeout(context.Background(), rpcBudget)
 		var ack map[string]any
 		_ = w.call(shutCtx, "shutdown", map[string]any{}, nil, &ack)
 		cancel()
@@ -336,9 +398,13 @@ func (w *Worker) Close(timeout time.Duration) error {
 	_ = w.stdin.Close()
 	w.writeMu.Unlock()
 
+	killWait := 2 * time.Second
+	if timeout < killWait {
+		killWait = timeout
+	}
 	select {
 	case <-w.waitCh:
-	case <-time.After(timeout):
+	case <-time.After(killWait):
 		if w.cmd != nil && w.cmd.Process != nil {
 			_ = w.cmd.Process.Kill()
 		}
@@ -350,7 +416,7 @@ func (w *Worker) Close(timeout time.Duration) error {
 func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(wireEnvelope), out any) error {
 	id := fmt.Sprintf("g_%d", w.seq.Add(1))
 	pc := &pendingCall{
-		events: make(chan wireEnvelope, 256),
+		events: make(chan wireEnvelope, perCallEventQueueCap),
 		done:   make(chan wireEnvelope, 1),
 	}
 
@@ -388,18 +454,21 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 	for {
 		select {
 		case ev := <-pc.events:
-			if onEvent != nil {
+			if !pc.overflowed.Load() && onEvent != nil {
 				onEvent(ev)
 			}
 		case res := <-pc.done:
-			// Drain any buffered events that arrived ahead of the terminal response!
 			for {
 				select {
 				case ev := <-pc.events:
-					if onEvent != nil {
+					if !pc.overflowed.Load() && onEvent != nil {
 						onEvent(ev)
 					}
 				default:
+					// Sticky overflow rule: NEVER return success after dropping even one provider stream event!
+					if pc.overflowed.Load() {
+						return errors.New("pi runtime stream event queue overflowed due to slow downstream consumer")
+					}
 					if !res.OK {
 						msg := strings.TrimSpace(res.Error)
 						if msg == "" {
@@ -416,7 +485,7 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 				}
 			}
 		case <-ctx.Done():
-			if op == "stream_chat" {
+			if op == "stream_chat" && pc.abortSent.CompareAndSwap(false, true) {
 				rawAbort, _ := json.Marshal(map[string]any{"target_id": id})
 				_ = w.sendFrame(wireEnvelope{
 					Type:   "req",
@@ -427,9 +496,11 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 			}
 			return ctx.Err()
 		case <-w.doneCh:
-			// Check if a terminal response raced with worker close before failing.
 			select {
 			case res := <-pc.done:
+				if pc.overflowed.Load() {
+					return errors.New("pi runtime stream event queue overflowed due to slow downstream consumer")
+				}
 				if res.OK {
 					if out != nil && len(res.Result) > 0 {
 						_ = json.Unmarshal(res.Result, out)
@@ -475,17 +546,18 @@ func (w *Worker) readLoop(stdout io.Reader) {
 				select {
 				case pc.events <- frame:
 				default:
-					// If the bounded queue is full due to an unresponsive downstream caller, abort that stream
-					// rather than stalling the shared IPC reader or cred_commit acknowledgments!
-					go func(callID string) {
-						rawAbort, _ := json.Marshal(map[string]any{"target_id": callID})
-						_ = w.sendFrame(wireEnvelope{
-							Type:   "req",
-							ID:     "overflow_" + callID,
-							Op:     "abort",
-							Params: rawAbort,
-						})
-					}(frame.ID)
+					pc.overflowed.Store(true)
+					if pc.abortSent.CompareAndSwap(false, true) {
+						go func(callID string) {
+							rawAbort, _ := json.Marshal(map[string]any{"target_id": callID})
+							_ = w.sendFrame(wireEnvelope{
+								Type:   "req",
+								ID:     "overflow_" + callID,
+								Op:     "abort",
+								Params: rawAbort,
+							})
+						}(frame.ID)
+					}
 				}
 			}
 		case "res":
@@ -499,13 +571,11 @@ func (w *Worker) readLoop(stdout io.Reader) {
 				}
 			}
 		case "host_req":
-			// Execute host RPC (cred_commit) on its own goroutine so disk locking never blocks readLoop!
 			go w.handleHostReq(frame)
 		}
 	}
 
 	if loopErr != nil && w.cmd != nil && w.cmd.Process != nil {
-		// Invalid framing on stdout indicates worker corruption -> terminate this worker immediately.
 		_ = w.cmd.Process.Kill()
 	}
 	w.failAll(loopErr)
@@ -536,22 +606,41 @@ func (w *Worker) handleHostReq(req wireEnvelope) {
 	}
 }
 
+// drainStderr reads lines continuously using ReadSlice so lines larger than 64 KiB
+// never terminate the reader loop or cause EPIPE in the Node child process.
 func (w *Worker) drainStderr(stderr io.Reader) {
-	sc := bufio.NewScanner(stderr)
-	buf := make([]byte, 0, 16*1024)
-	sc.Buffer(buf, 128*1024)
-	for sc.Scan() {
-		line := sanitizeDiagnosticLine(sc.Text())
-		if line == "" {
+	reader := bufio.NewReaderSize(stderr, 32*1024)
+	skipUntilNewline := false
+	for {
+		slice, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if !skipUntilNewline {
+				line := sanitizeDiagnosticLine(string(slice))
+				w.appendStderrTail(line)
+			}
+			skipUntilNewline = true
 			continue
 		}
-		w.stderrTailMu.Lock()
-		w.stderrLines = append(w.stderrLines, line)
-		if len(w.stderrLines) > 12 {
-			w.stderrLines = w.stderrLines[len(w.stderrLines)-12:]
+		if len(slice) > 0 && !skipUntilNewline {
+			w.appendStderrTail(sanitizeDiagnosticLine(string(slice)))
 		}
-		w.stderrTailMu.Unlock()
+		skipUntilNewline = false
+		if err != nil {
+			return
+		}
 	}
+}
+
+func (w *Worker) appendStderrTail(line string) {
+	if line == "" {
+		return
+	}
+	w.stderrTailMu.Lock()
+	w.stderrLines = append(w.stderrLines, line)
+	if len(w.stderrLines) > 12 {
+		w.stderrLines = w.stderrLines[len(w.stderrLines)-12:]
+	}
+	w.stderrTailMu.Unlock()
 }
 
 func sanitizeDiagnosticLine(s string) string {
@@ -560,7 +649,10 @@ func sanitizeDiagnosticLine(s string) string {
 		return ""
 	}
 	lower := strings.ToLower(s)
-	for _, secretMarker := range []string{"access_token", "refresh_token", "authorization", "code=", "dpop"} {
+	for _, secretMarker := range []string{
+		"access_token", "refresh_token", "client_secret", "authorization",
+		"bearer ", "ya29.", "eyjh", "code=", "state=", "dpop", "oauth2callback",
+	} {
 		if strings.Contains(lower, secretMarker) {
 			return "[redacted sidecar auth diagnostic]"
 		}
@@ -614,22 +706,28 @@ func (w *Worker) failAll(err error) {
 	w.mu.Unlock()
 }
 
-// Pool manages warm Node sidecar workers keyed by (nodePath, pkgDir, proxyURL),
-// automatically recovering dead workers and supporting clean quiesce/shutdown + reopen.
+// Pool manages warm Node sidecar workers keyed by (nodePath, pkgDir, revision, proxyURL),
+// tracking lifecycle epochs so startups racing with QuiesceAndStop are never admitted after Reopen.
 type Pool struct {
 	mu         sync.Mutex
+	cond       *sync.Cond
 	scratchDir string
 	onCommit   CredCommitFunc
 	stopping   bool
+	epoch      uint64
+	starting   int
 	workers    map[string]*Worker
 }
 
 func NewPool(scratchDir string, onCommit CredCommitFunc) *Pool {
-	return &Pool{
+	p := &Pool{
 		scratchDir: scratchDir,
 		onCommit:   onCommit,
+		epoch:      1,
 		workers:    make(map[string]*Worker),
 	}
+	p.cond = sync.NewCond(&p.mu)
+	return p
 }
 
 func (p *Pool) SetScratchDir(dir string) {
@@ -638,16 +736,17 @@ func (p *Pool) SetScratchDir(dir string) {
 	p.mu.Unlock()
 }
 
-// Reopen allows a previously quiesced pool to accept worker requests again after plugin.reconfigure rollback.
 func (p *Pool) Reopen() {
 	p.mu.Lock()
-	p.stopping = false
+	if p.stopping {
+		p.stopping = false
+		p.epoch++
+	}
 	p.mu.Unlock()
 }
 
-// Acquire returns a healthy warm Worker matching (nodePath, pkgDir, proxyURL), spawning one on first demand or after a crash.
-func (p *Pool) Acquire(ctx context.Context, nodePath, pkgDir, proxyURL string) (*Worker, error) {
-	key := nodePath + "\x00" + pkgDir + "\x00" + strings.TrimSpace(proxyURL)
+func (p *Pool) Acquire(ctx context.Context, nodePath, pkgDir string, revision int64, proxyURL string) (*Worker, error) {
+	key := nodePath + "\x00" + pkgDir + "\x00" + strconv.FormatInt(revision, 10) + "\x00" + strings.TrimSpace(proxyURL)
 
 	p.mu.Lock()
 	if p.stopping {
@@ -661,35 +760,62 @@ func (p *Pool) Acquire(ctx context.Context, nodePath, pkgDir, proxyURL string) (
 		}
 		delete(p.workers, key)
 	}
+	startEpoch := p.epoch
+	p.starting++
 	scratch := p.scratchDir
 	commitFn := p.onCommit
 	p.mu.Unlock()
 
 	created, err := startWorker(ctx, nodePath, pkgDir, strings.TrimSpace(proxyURL), scratch, commitFn)
-	if err != nil {
-		return nil, err
-	}
 
 	p.mu.Lock()
-	if p.stopping {
+	p.starting--
+	p.cond.Broadcast()
+	if err != nil {
 		p.mu.Unlock()
-		_ = created.Close(2 * time.Second)
-		return nil, errors.New("pi runtime pool is quiescing")
+		return nil, err
+	}
+	if p.stopping || p.epoch != startEpoch {
+		p.mu.Unlock()
+		_ = created.Close(3 * time.Second)
+		return nil, errors.New("pi runtime pool quiesced during worker startup")
 	}
 	if winner, ok := p.workers[key]; ok && winner.Alive() {
 		p.mu.Unlock()
-		_ = created.Close(2 * time.Second)
+		_ = created.Close(3 * time.Second)
 		return winner, nil
+	}
+	// Evict any older revision workers for the same (nodePath, pkgDir, proxyURL).
+	prefix := nodePath + "\x00" + pkgDir + "\x00"
+	suffix := "\x00" + strings.TrimSpace(proxyURL)
+	var stale []*Worker
+	for k, w := range p.workers {
+		if k != key && strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) {
+			stale = append(stale, w)
+			delete(p.workers, k)
+		}
 	}
 	p.workers[key] = created
 	p.mu.Unlock()
+
+	for _, old := range stale {
+		go func(wk *Worker) { _ = wk.Close(16 * time.Second) }(old)
+	}
 	return created, nil
 }
 
-// QuiesceAndStop idempotently drains and stops all active workers within timeout.
+// QuiesceAndStop closes admission, waits for any in-flight worker starts to finish,
+// and settles credential writes across all active workers within timeout.
 func (p *Pool) QuiesceAndStop(timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = 16 * time.Second
+	}
 	p.mu.Lock()
 	p.stopping = true
+	p.epoch++
+	for p.starting > 0 {
+		p.cond.Wait()
+	}
 	active := make([]*Worker, 0, len(p.workers))
 	for k, w := range p.workers {
 		active = append(active, w)

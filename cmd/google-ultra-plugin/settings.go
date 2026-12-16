@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -98,54 +99,66 @@ func defaultConfigSnapshot() pluginConfigSnapshot {
 	}
 }
 
+// parseAndValidateSettings rebuilds replaceable plugin fields from clean defaults on each configuration pass
+// so removing a setting (such as proxy_url or min_token_interval) from config.yaml clears it immediately.
 func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (pluginConfigSnapshot, error) {
-	next := prev
-	if next.PiNpmVersion == "" {
-		next.PiNpmVersion = piruntime.DefaultTestedPiVersion
-	}
-	if next.PilotEndDate == "" {
-		next.PilotEndDate = ultravault.DefaultPilotEndDate
-	}
+	next := defaultConfigSnapshot()
+	next.Generation = prev.Generation + 1
+	// Retain host-discovered auth-dir / proxy-url when CPA sends only the plugin subsection.
+	next.HostAuthDir = prev.HostAuthDir
+	next.HostProxyURL = prev.HostProxyURL
+
 	if len(strings.TrimSpace(string(configYAML))) == 0 {
-		next.Generation++
 		return next, nil
 	}
 
-	// Capture host-level auth-dir and proxy-url when CPA hands over full config.yaml.
+	var rootMap map[string]any
+	if err := yaml.Unmarshal(configYAML, &rootMap); err != nil {
+		return prev, fmt.Errorf("invalid plugin configuration YAML: %w", err)
+	}
+
 	var hostRoot struct {
 		AuthDir  string `yaml:"auth-dir"`
 		ProxyURL string `yaml:"proxy-url"`
-		Plugins  struct {
+		OAuth    struct {
+			AuthDir string `yaml:"auth-dir"`
+		} `yaml:"oauth"`
+		Requests struct {
+			ProxyURL string `yaml:"proxy-url"`
+		} `yaml:"requests"`
+		Plugins struct {
 			Configs map[string]rawPluginSettings `yaml:"configs"`
 		} `yaml:"plugins"`
 	}
 	if err := yaml.Unmarshal(configYAML, &hostRoot); err != nil {
 		return prev, fmt.Errorf("invalid plugin configuration YAML: %w", err)
 	}
-	if strings.TrimSpace(hostRoot.AuthDir) != "" {
-		next.HostAuthDir = strings.TrimSpace(hostRoot.AuthDir)
+
+	_, isFullHostConfig := rootMap["plugins"]
+	if authDir := firstNonEmptyTrim(hostRoot.OAuth.AuthDir, hostRoot.AuthDir); authDir != "" {
+		next.HostAuthDir = authDir
 	}
-	if strings.TrimSpace(hostRoot.ProxyURL) != "" {
-		next.HostProxyURL = strings.TrimSpace(hostRoot.ProxyURL)
+	if isFullHostConfig {
+		next.HostProxyURL = firstNonEmptyTrim(hostRoot.Requests.ProxyURL, hostRoot.ProxyURL)
+	} else if hp := firstNonEmptyTrim(hostRoot.Requests.ProxyURL, hostRoot.ProxyURL); hp != "" {
+		next.HostProxyURL = hp
 	}
 
 	var update rawPluginSettings
 	foundNested := false
 	for _, key := range []string{pluginID, "google_ultra_cpa", "google-ultra"} {
-		if candidate, ok := hostRoot.Plugins.Configs[key]; ok && !candidate.isZero() {
+		if candidate, ok := hostRoot.Plugins.Configs[key]; ok {
 			update = candidate
 			foundNested = true
 			break
 		}
 	}
-	if !foundNested {
+	if !foundNested && !isFullHostConfig {
 		var direct rawPluginSettings
 		if err := yaml.Unmarshal(configYAML, &direct); err != nil {
 			return prev, fmt.Errorf("invalid %s configuration YAML: %w", pluginID, err)
 		}
-		if !direct.isZero() {
-			update = direct
-		}
+		update = direct
 	}
 
 	if update.EndpointBridge != nil {
@@ -159,30 +172,14 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 	if strings.TrimSpace(update.PiNpmVersion) != "" {
 		next.PiNpmVersion = strings.TrimSpace(update.PiNpmVersion)
 	}
-	if strings.TrimSpace(update.PiPackageDir) != "" {
-		next.PiPackageDir = strings.TrimSpace(update.PiPackageDir)
-	}
-	if strings.TrimSpace(update.PiBinary) != "" {
-		next.PiBinary = strings.TrimSpace(update.PiBinary)
-	}
-	if strings.TrimSpace(update.NodeBinary) != "" {
-		next.NodeBinary = strings.TrimSpace(update.NodeBinary)
-	}
-	if strings.TrimSpace(update.NpmBinary) != "" {
-		next.NpmBinary = strings.TrimSpace(update.NpmBinary)
-	}
-	if strings.TrimSpace(update.VaultDir) != "" {
-		next.VaultDir = strings.TrimSpace(update.VaultDir)
-	}
-	if strings.TrimSpace(update.PiAuthPath) != "" {
-		next.PiAuthPath = strings.TrimSpace(update.PiAuthPath)
-	}
-	if strings.TrimSpace(update.PiSignedInPath) != "" {
-		next.PiSignedInPath = strings.TrimSpace(update.PiSignedInPath)
-	}
-	if strings.TrimSpace(update.PiModelsStorePath) != "" {
-		next.PiModelsStorePath = strings.TrimSpace(update.PiModelsStorePath)
-	}
+	next.PiPackageDir = strings.TrimSpace(update.PiPackageDir)
+	next.PiBinary = strings.TrimSpace(update.PiBinary)
+	next.NodeBinary = strings.TrimSpace(update.NodeBinary)
+	next.NpmBinary = strings.TrimSpace(update.NpmBinary)
+	next.VaultDir = strings.TrimSpace(update.VaultDir)
+	next.PiAuthPath = strings.TrimSpace(update.PiAuthPath)
+	next.PiSignedInPath = strings.TrimSpace(update.PiSignedInPath)
+	next.PiModelsStorePath = strings.TrimSpace(update.PiModelsStorePath)
 	if len(update.PiSessionGlobs) > 0 {
 		next.PiSessionGlobs = append([]string(nil), update.PiSessionGlobs...)
 	}
@@ -229,20 +226,51 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 	}
 	if strings.TrimSpace(update.ProxyURL) != "" {
 		parsed, err := url.Parse(strings.TrimSpace(update.ProxyURL))
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5" && parsed.Scheme != "socks5h") {
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5" && parsed.Scheme != "socks5h") || parsed.Host == "" {
 			return prev, fmt.Errorf("proxy_url %q must be a valid http/https/socks5 proxy URL", update.ProxyURL)
 		}
 		next.ProxyURL = strings.TrimSpace(update.ProxyURL)
 	}
-	if strings.TrimSpace(update.QuotaEndpointOverride) != "" {
-		next.QuotaEndpointOverride = strings.TrimSpace(update.QuotaEndpointOverride)
+	if qOverride := strings.TrimSpace(update.QuotaEndpointOverride); qOverride != "" {
+		if !isLoopbackTestURL(qOverride) {
+			return prev, fmt.Errorf("quota_endpoint_override %q is restricted to local loopback test servers (127.0.0.1 / localhost / ::1)", qOverride)
+		}
+		next.QuotaEndpointOverride = qOverride
 	}
-	if strings.TrimSpace(update.InteractionsBaseURLOverride) != "" {
-		next.InteractionsBaseURLOverride = strings.TrimSpace(update.InteractionsBaseURLOverride)
+	if bOverride := strings.TrimSpace(update.InteractionsBaseURLOverride); bOverride != "" {
+		if !isLoopbackTestURL(bOverride) {
+			return prev, fmt.Errorf("interactions_base_url_override %q is restricted to local loopback test servers (127.0.0.1 / localhost / ::1)", bOverride)
+		}
+		next.InteractionsBaseURLOverride = bOverride
 	}
 
-	next.Generation++
+	// Validate path non-overlap before accepting configuration!
+	if err := buildVaultConfig(next).ValidateNonOverlappingPaths(); err != nil {
+		return prev, err
+	}
 	return next, nil
+}
+
+func isLoopbackTestURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil {
+		return false
+	}
+	host := parsed.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func firstNonEmptyTrim(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func normalizeOriginURL(raw string) (string, bool) {

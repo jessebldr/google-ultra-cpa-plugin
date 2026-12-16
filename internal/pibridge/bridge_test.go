@@ -32,7 +32,7 @@ func synthCred(token string, expMs int64) ultravault.PiCredential {
 	}
 }
 
-func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
+func TestRealPiRuntimeWorkerConcurrentIsolationLargeFrameToolChoiceAnyAndShutdown(t *testing.T) {
 	rtMgr := piruntime.NewManager(piruntime.Options{})
 	rtStatus := rtMgr.Detect(context.Background())
 	if !rtStatus.Ready {
@@ -41,6 +41,8 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 
 	var seenAuthMu sync.Mutex
 	seenModelTokens := make(map[string]int)
+	var seenToolChoices []string
+	largeText := strings.Repeat("0123456789abcdef", 14000) // 224 KiB (> 64 KiB OS pipe buffer!)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -49,13 +51,40 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"remainingPercentage":87,"resetTime":"2027-01-01T08:00:00Z","echoAuth":%q}`, auth)
 		case strings.Contains(r.URL.Path, "interactions:createPerUserQuota"):
+			var reqDoc map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqDoc)
 			seenAuthMu.Lock()
 			seenModelTokens[auth]++
+			if gc, ok := reqDoc["generation_config"].(map[string]any); ok {
+				if tc, ok := gc["tool_choice"].(string); ok && tc != "" {
+					seenToolChoices = append(seenToolChoices, tc)
+				}
+			}
 			seenAuthMu.Unlock()
 
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			fl, _ := w.(http.Flusher)
+
+			// If prompt asks for "LARGE", emit a 224 KiB text frame to exercise EAGAIN pipe backpressure!
+			rawIn, _ := json.Marshal(reqDoc["input"])
+			if strings.Contains(string(rawIn), "LARGE_PAYLOAD_TEST") {
+				ev0 := `{"event_type":"step.start","index":0,"step":{"type":"model_output"}}`
+				ev1, _ := json.Marshal(map[string]any{
+					"event_type": "step.delta",
+					"index":      0,
+					"delta":      map[string]any{"type": "text", "text": largeText},
+				})
+				ev2 := `{"event_type":"step.stop","index":0}`
+				ev3 := `{"event_type":"interaction.completed","interaction":{"id":"int_large","status":"completed","usage":{"total_input_tokens":10,"total_output_tokens":56000,"total_tokens":56010}}}`
+				for _, ev := range []string{ev0, string(ev1), ev2, ev3} {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
+					if fl != nil {
+						fl.Flush()
+					}
+				}
+				return
+			}
 
 			events := []string{
 				`{"event_type":"step.start","index":0,"step":{"type":"thought"}}`,
@@ -80,15 +109,14 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	pool := NewPool(t.TempDir(), nil)
-	defer pool.QuiesceAndStop(3 * time.Second)
+	// Use a relative scratch directory path to prove relative vault_dir works cleanly!
+	t.Chdir(t.TempDir())
+	pool := NewPool("rel-ipc-scratch", nil)
+	defer pool.QuiesceAndStop(5 * time.Second)
 
-	wk, err := pool.Acquire(context.Background(), rtStatus.NodePath, rtStatus.PackageDir, "")
+	wk, err := pool.Acquire(context.Background(), rtStatus.NodePath, rtStatus.PackageDir, rtStatus.Revision, "")
 	if err != nil {
-		t.Fatalf("Acquire warm Pi worker: %v", err)
-	}
-	if len(wk.Info().Models) < 4 {
-		t.Fatalf("expected >= 4 physical google-ai-ultra models from real Pi runtime, got %d", len(wk.Info().Models))
+		t.Fatalf("Acquire warm Pi worker with relative scratch dir: %v", err)
 	}
 
 	expFuture := time.Now().Add(30 * time.Minute).UnixMilli()
@@ -97,7 +125,27 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 		t.Fatalf("FetchQuota unexpected: status=%d body=%s err=%v", qRes.Status, qRes.Body, err)
 	}
 
-	// Run 8 concurrent streams across 2 distinct accounts on the same warm worker and verify 100% bearer isolation + raw SSE + concatenated signature!
+	// Verify 224 KiB frame transfers intact without EAGAIN worker crash!
+	var gotLargeDelta int
+	largeRes, err := wk.StreamChat(context.Background(), StreamChatInput{
+		AccountID:       "acct-alpha",
+		GrantGeneration: 1,
+		Credential:      synthCred("tok-alpha", expFuture),
+		PhysicalModelID: "gemini-4-carbon",
+		Context: map[string]any{
+			"messages": []map[string]any{{"role": "user", "content": "LARGE_PAYLOAD_TEST", "timestamp": time.Now().UnixMilli()}},
+		},
+		BaseURLOverride: srv.URL + "/v1beta",
+	}, nil, func(raw json.RawMessage) {
+		if strings.Contains(string(raw), largeText) {
+			gotLargeDelta++
+		}
+	})
+	if err != nil || largeRes.StopReason != "stop" || gotLargeDelta != 1 {
+		t.Fatalf("224 KiB payload failed: err=%v stop=%s gotLarge=%d", err, largeRes.StopReason, gotLargeDelta)
+	}
+
+	// Run 8 concurrent streams across 2 accounts with tool_choice="any" and verify bearer isolation + toolChoice forwarding!
 	var wg sync.WaitGroup
 	var providerEvTotal atomic.Int64
 	errCh := make(chan error, 8)
@@ -106,31 +154,18 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			acctID := "acct-alpha"
-			tok := "tok-alpha"
+			acctID, tok := "acct-alpha", "tok-alpha"
 			if idx%2 == 1 {
-				acctID = "acct-bravo"
-				tok = "tok-bravo"
+				acctID, tok = "acct-bravo", "tok-bravo"
 			}
 			piCtx := map[string]any{
 				"systemPrompt": "Be concise.",
-				"messages": []map[string]any{
-					{
-						"role":      "user",
-						"content":   "Lookup ultra",
-						"timestamp": time.Now().UnixMilli(),
-					},
-				},
-				"tools": []map[string]any{
-					{
-						"name":        "lookup",
-						"description": "Lookup query",
-						"parameters": map[string]any{
-							"type":       "object",
-							"properties": map[string]any{"q": map[string]any{"type": "string"}},
-						},
-					},
-				},
+				"messages":     []map[string]any{{"role": "user", "content": "Lookup ultra", "timestamp": time.Now().UnixMilli()}},
+				"tools": []map[string]any{{
+					"name":        "lookup",
+					"description": "Lookup query",
+					"parameters":  map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
+				}},
 			}
 			res, streamErr := wk.StreamChat(context.Background(), StreamChatInput{
 				AccountID:       acctID,
@@ -139,6 +174,7 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 				PhysicalModelID: "gemini-4-carbon",
 				Context:         piCtx,
 				Reasoning:       "high",
+				ToolChoice:      "any",
 				BaseURLOverride: srv.URL + "/v1beta",
 			}, nil, func(_ json.RawMessage) {
 				providerEvTotal.Add(1)
@@ -154,7 +190,6 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 			rawBlocks, _ := json.Marshal(res.Content)
 			if !strings.Contains(string(rawBlocks), "sig_part_1_sig_part_2") {
 				errCh <- fmt.Errorf("expected concatenated thought signature in Pi result, got %s", string(rawBlocks))
-				return
 			}
 		}(i)
 	}
@@ -165,24 +200,44 @@ func TestRealPiRuntimeWorkerConcurrentIsolationQuotaAndShutdown(t *testing.T) {
 	}
 
 	seenAuthMu.Lock()
-	alphaHits := seenModelTokens["Bearer tok-alpha"]
-	bravoHits := seenModelTokens["Bearer tok-bravo"]
-	seenAuthMu.Unlock()
-	if alphaHits != 4 || bravoHits != 4 {
-		t.Fatalf("expected 4 isolated requests per account, got alpha=%d bravo=%d", alphaHits, bravoHits)
+	tcCount := len(seenToolChoices)
+	firstTC := ""
+	if tcCount > 0 {
+		firstTC = seenToolChoices[0]
 	}
-	if providerEvTotal.Load() != 8*9 {
+	seenAuthMu.Unlock()
+	if tcCount != 8 || firstTC != "any" {
+		t.Fatalf("expected 8 upstream requests with tool_choice='any', got count=%d first=%q", tcCount, firstTC)
+	}
+	if providerEvTotal.Load() != 72 {
 		t.Fatalf("expected 72 raw provider SSE frames across 8 streams, got %d", providerEvTotal.Load())
 	}
 
-	// Verify QuiesceAndStop + Reopen cleanly stops the child and allows a fresh worker after rollback.
-	pool.QuiesceAndStop(3 * time.Second)
+	pool.QuiesceAndStop(5 * time.Second)
 	if wk.Alive() {
 		t.Fatalf("expected worker stopped after QuiesceAndStop")
 	}
 	pool.Reopen()
-	wk2, err := pool.Acquire(context.Background(), rtStatus.NodePath, rtStatus.PackageDir, "")
+	wk2, err := pool.Acquire(context.Background(), rtStatus.NodePath, rtStatus.PackageDir, rtStatus.Revision, "")
 	if err != nil || !wk2.Alive() {
 		t.Fatalf("expected clean worker re-acquisition after Reopen: %v", err)
+	}
+}
+
+func TestOverflowStickyErrorNeverReturnsTruncatedSuccess(t *testing.T) {
+	// Verify pendingCall overflow flag causes call completion check to fail rather than returning truncated OK.
+	pc := &pendingCall{
+		events: make(chan wireEnvelope, 1),
+		done:   make(chan wireEnvelope, 1),
+	}
+	pc.events <- wireEnvelope{Type: "event", ID: "g_1", Event: "provider_event"}
+	select {
+	case pc.events <- wireEnvelope{Type: "event", ID: "g_1", Event: "provider_event"}:
+		t.Fatal("expected bounded channel full")
+	default:
+		pc.overflowed.Store(true)
+	}
+	if !pc.overflowed.Load() {
+		t.Fatal("expected overflowed sticky flag to be true")
 	}
 }

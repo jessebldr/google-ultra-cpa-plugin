@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,16 +16,17 @@ const (
 	defaultThoughtTTL      = 30 * time.Minute
 )
 
-// CacheScope isolates cached thought signatures across distinct CPA callers, accounts, generations, and models.
+// CacheScope isolates cached thought signatures across distinct trusted CPA callers, conversation prefixes, accounts, generations, and models.
+// Replay is disabled automatically whenever CallerScope is empty (no trusted caller identity).
 type CacheScope struct {
-	CallerScope     string
-	SessionScope    string
-	AccountID       string
-	GrantGeneration uint64
-	PhysicalModelID string
+	CallerScope      string
+	SessionScope     string
+	TurnPrefixDigest string
+	AccountID        string
+	GrantGeneration  uint64
+	PhysicalModelID  string
 }
 
-// SignedThoughtBlock holds one thought summary and its provider signature.
 type SignedThoughtBlock struct {
 	Thinking  string
 	Signature string
@@ -40,8 +42,6 @@ type thoughtCacheEntry struct {
 	seq        uint64
 }
 
-// ThoughtReplayCache stores ordered signed thought blocks for clients (such as OpenAI Chat tools)
-// that drop Gemini thought signatures between tool-call and tool-result turns.
 type ThoughtReplayCache struct {
 	mu      sync.Mutex
 	ttl     time.Duration
@@ -60,7 +60,7 @@ func NewThoughtReplayCache(ttl time.Duration) *ThoughtReplayCache {
 }
 
 func (c *ThoughtReplayCache) Store(scope CacheScope, toolCallID, toolName string, args any, blocks []SignedThoughtBlock, now time.Time) {
-	if c == nil || scope.AccountID == "" || scope.PhysicalModelID == "" || toolCallID == "" || len(blocks) == 0 {
+	if c == nil || strings.TrimSpace(scope.CallerScope) == "" || scope.AccountID == "" || scope.PhysicalModelID == "" || toolCallID == "" || len(blocks) == 0 {
 		return
 	}
 	totalBytes := 0
@@ -89,7 +89,6 @@ func (c *ThoughtReplayCache) Store(scope CacheScope, toolCallID, toolName string
 
 	if existing, ok := c.entries[key]; ok && existing.expiresAt.After(now) {
 		if existing.tombstoned || existing.digest != valDigest {
-			// Conflicting toolCallID reuse within the same caller/account/model scope -> tombstone rather than replay ambiguity!
 			c.entries[key] = thoughtCacheEntry{
 				accountID:  scope.AccountID,
 				generation: scope.GrantGeneration,
@@ -115,7 +114,7 @@ func (c *ThoughtReplayCache) Store(scope CacheScope, toolCallID, toolName string
 }
 
 func (c *ThoughtReplayCache) Lookup(scope CacheScope, toolCallID, toolName string, args any, now time.Time) []SignedThoughtBlock {
-	if c == nil || scope.AccountID == "" || scope.PhysicalModelID == "" || toolCallID == "" {
+	if c == nil || strings.TrimSpace(scope.CallerScope) == "" || scope.AccountID == "" || scope.PhysicalModelID == "" || toolCallID == "" {
 		return nil
 	}
 	key := buildThoughtKey(scope, toolCallID, toolName, args)
@@ -176,9 +175,10 @@ func (c *ThoughtReplayCache) evictOldestLocked() {
 
 func buildThoughtKey(scope CacheScope, toolCallID, toolName string, args any) string {
 	canonicalArgs, _ := json.Marshal(args)
-	raw := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s",
+	raw := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s",
 		scope.CallerScope,
 		scope.SessionScope,
+		scope.TurnPrefixDigest,
 		scope.AccountID,
 		scope.GrantGeneration,
 		scope.PhysicalModelID,
@@ -199,4 +199,25 @@ func hashBlocks(blocks []SignedThoughtBlock) string {
 		_, _ = h.Write([]byte{1})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func computeTurnPrefixDigest(systemPrompt string, priorMessages []map[string]any) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(systemPrompt))
+	_, _ = h.Write([]byte{0})
+	for _, m := range priorMessages {
+		role, _ := m["role"].(string)
+		_, _ = h.Write([]byte(role))
+		_, _ = h.Write([]byte{':'})
+		switch role {
+		case "toolResult":
+			id, _ := m["toolCallId"].(string)
+			name, _ := m["toolName"].(string)
+			_, _ = h.Write([]byte(id + ":" + name + ":"))
+		}
+		rawContent, _ := json.Marshal(m["content"])
+		_, _ = h.Write(rawContent)
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
 }

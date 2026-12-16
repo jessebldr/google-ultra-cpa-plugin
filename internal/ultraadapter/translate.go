@@ -17,13 +17,14 @@ import (
 
 // ConvertedPiRequest is the complete input bundle ready for pibridge.Worker.StreamChat.
 type ConvertedPiRequest struct {
-	PublicModelID   string
-	PhysicalModelID string
-	Context         map[string]any
-	Reasoning       string
-	MaxTokens       int
-	ToolChoice      string
-	SessionScope    string
+	PublicModelID    string
+	PhysicalModelID  string
+	Context          map[string]any
+	Reasoning        string
+	MaxTokens        int
+	ToolChoice       string
+	SessionScope     string
+	TurnPrefixDigest string
 }
 
 // UsageMetrics captures original Google Interactions token counters before Pi's internal normalization.
@@ -80,7 +81,7 @@ func InteractionsToPiRequest(
 	sysPrompt := extractSystemInstruction(root.Get("system_instruction"))
 	tools := extractPiTools(root.Get("tools"))
 
-	messages, err := extractPiMessages(root.Get("input"), physicalID, scope, cache, now)
+	messages, err := extractPiMessages(root.Get("input"), sysPrompt, physicalID, scope, cache, now)
 	if err != nil {
 		return ConvertedPiRequest{}, err
 	}
@@ -106,12 +107,9 @@ func InteractionsToPiRequest(
 		maxTokens = int(root.Get("max_tokens").Int())
 	}
 
-	toolChoice := ""
-	switch strings.ToLower(strings.TrimSpace(firstNonEmptyStr(genCfg.Get("tool_choice").String(), root.Get("tool_choice").String()))) {
-	case "none":
-		toolChoice = "none"
-	case "auto", "required", "any":
-		toolChoice = "auto"
+	toolChoice, err := parseToolChoice(genCfg.Get("tool_choice"), root.Get("tool_choice"))
+	if err != nil {
+		return ConvertedPiRequest{}, err
 	}
 
 	piCtx := map[string]any{
@@ -125,14 +123,51 @@ func InteractionsToPiRequest(
 	}
 
 	return ConvertedPiRequest{
-		PublicModelID:   publicID,
-		PhysicalModelID: physicalID,
-		Context:         piCtx,
-		Reasoning:       reasoning,
-		MaxTokens:       maxTokens,
-		ToolChoice:      toolChoice,
-		SessionScope:    scope.SessionScope,
+		PublicModelID:    publicID,
+		PhysicalModelID:  physicalID,
+		Context:          piCtx,
+		Reasoning:        reasoning,
+		MaxTokens:        maxTokens,
+		ToolChoice:       toolChoice,
+		SessionScope:     scope.SessionScope,
+		TurnPrefixDigest: computeTurnPrefixDigest(sysPrompt, messages),
 	}, nil
+}
+
+func parseToolChoice(nodes ...gjson.Result) (string, error) {
+	for _, n := range nodes {
+		if !n.Exists() || n.Type == gjson.Null {
+			continue
+		}
+		if n.IsObject() {
+			t := strings.ToLower(strings.TrimSpace(n.Get("type").String()))
+			switch t {
+			case "auto":
+				return "auto", nil
+			case "none":
+				return "none", nil
+			case "any", "required":
+				return "any", nil
+			default:
+				return "", errors.New("named-function tool_choice objects are not supported by Google AI Ultra Interactions API; use auto, required, any, or none")
+			}
+		}
+		val := strings.ToLower(strings.TrimSpace(n.String()))
+		if val == "" {
+			continue
+		}
+		switch val {
+		case "none":
+			return "none", nil
+		case "auto":
+			return "auto", nil
+		case "required", "any":
+			return "any", nil
+		default:
+			return "", fmt.Errorf("unsupported tool_choice %q; use auto, required, any, or none", n.String())
+		}
+	}
+	return "", nil
 }
 
 func extractSystemInstruction(node gjson.Result) string {
@@ -192,6 +227,7 @@ func extractPiTools(node gjson.Result) []map[string]any {
 
 func extractPiMessages(
 	inputNode gjson.Result,
+	sysPrompt string,
 	physicalModelID string,
 	scope CacheScope,
 	cache *ThoughtReplayCache,
@@ -225,13 +261,14 @@ func extractPiMessages(
 			return
 		}
 		blocks := pendingAssistant
-		if pendingHasToolCall && !pendingHasSignedThought && cache != nil {
-			// Look up the first toolCall of this assistant turn in our isolated ThoughtReplayCache.
+		if pendingHasToolCall && !pendingHasSignedThought && cache != nil && strings.TrimSpace(scope.CallerScope) != "" {
+			turnScope := scope
+			turnScope.TurnPrefixDigest = computeTurnPrefixDigest(sysPrompt, messages)
 			for _, b := range blocks {
 				if b["type"] == "toolCall" {
 					callID, _ := b["id"].(string)
 					callName, _ := b["name"].(string)
-					replayed := cache.Lookup(scope, callID, callName, b["arguments"], now)
+					replayed := cache.Lookup(turnScope, callID, callName, b["arguments"], now)
 					if len(replayed) > 0 {
 						injected := make([]map[string]any, 0, len(replayed)+len(blocks))
 						for _, tb := range replayed {
@@ -241,7 +278,6 @@ func extractPiMessages(
 								"thinkingSignature": tb.Signature,
 							})
 						}
-						// Strip any unsigned thought summary placeholders if we have the genuine signed group.
 						for _, orig := range blocks {
 							if orig["type"] == "thinking" {
 								if sig, _ := orig["thinkingSignature"].(string); sig == "" {
@@ -251,8 +287,8 @@ func extractPiMessages(
 							injected = append(injected, orig)
 						}
 						blocks = injected
+						break
 					}
-					break
 				}
 			}
 		}
@@ -277,6 +313,7 @@ func extractPiMessages(
 	}
 
 	stepSeq := 0
+	var convErr error
 	inputNode.ForEach(func(_, step gjson.Result) bool {
 		stepSeq++
 		stepType := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(step.Get("type").String(), step.Get("role").String())))
@@ -284,7 +321,11 @@ func extractPiMessages(
 		switch stepType {
 		case "user_input", "user":
 			flushAssistant()
-			content := extractUserOrToolContent(step.Get("content"))
+			content, err := extractUserOrToolContent(step.Get("content"))
+			if err != nil {
+				convErr = err
+				return false
+			}
 			if len(content) == 0 {
 				if txt := step.Get("text").String(); txt != "" {
 					content = []map[string]any{{"type": "text", "text": txt}}
@@ -319,7 +360,12 @@ func extractPiMessages(
 			pendingAssistant = append(pendingAssistant, blk)
 
 		case "model_output", "assistant":
-			for _, part := range extractUserOrToolContent(step.Get("content")) {
+			parts, err := extractUserOrToolContent(step.Get("content"))
+			if err != nil {
+				convErr = err
+				return false
+			}
+			for _, part := range parts {
 				if part["type"] == "text" {
 					if txt, _ := part["text"].(string); txt != "" {
 						pendingAssistant = append(pendingAssistant, map[string]any{
@@ -367,7 +413,11 @@ func extractPiMessages(
 				name = "tool"
 			}
 			resNode := firstExistingNode(step, "result", "output", "content")
-			content := extractUserOrToolContent(resNode)
+			content, err := extractUserOrToolContent(resNode)
+			if err != nil {
+				convErr = err
+				return false
+			}
 			if len(content) == 0 {
 				content = []map[string]any{{"type": "text", "text": ""}}
 			}
@@ -384,18 +434,22 @@ func extractPiMessages(
 		return true
 	})
 
+	if convErr != nil {
+		return nil, convErr
+	}
 	flushAssistant()
 	return messages, nil
 }
 
-func extractUserOrToolContent(node gjson.Result) []map[string]any {
+func extractUserOrToolContent(node gjson.Result) ([]map[string]any, error) {
 	if !node.Exists() {
-		return nil
+		return nil, nil
 	}
 	if node.Type == gjson.String {
-		return []map[string]any{{"type": "text", "text": node.String()}}
+		return []map[string]any{{"type": "text", "text": node.String()}}, nil
 	}
 	var out []map[string]any
+	var partErr error
 	appendPart := func(p gjson.Result) {
 		if p.Type == gjson.String {
 			out = append(out, map[string]any{"type": "text", "text": p.String()})
@@ -406,27 +460,36 @@ func extractUserOrToolContent(node gjson.Result) []map[string]any {
 		case "image", "input_image":
 			mime := strings.TrimSpace(firstNonEmptyStr(p.Get("mime_type").String(), p.Get("media_type").String(), p.Get("source.media_type").String()))
 			data := strings.TrimSpace(firstNonEmptyStr(p.Get("data").String(), p.Get("source.data").String()))
-			if urlStr := strings.TrimSpace(firstNonEmptyStr(p.Get("image_url.url").String(), p.Get("image_url").String())); data == "" && strings.HasPrefix(urlStr, "data:") {
-				if m, d, ok := splitDataURL(urlStr); ok {
-					mime, data = m, d
+			urlStr := strings.TrimSpace(firstNonEmptyStr(p.Get("image_url.url").String(), p.Get("image_url").String(), p.Get("url").String(), p.Get("source.url").String()))
+			if data == "" && urlStr != "" {
+				m, d, ok := splitDataURL(urlStr)
+				if !ok {
+					partErr = errors.New("external image URLs are not supported by Google AI Ultra; supply base64 data: URIs")
+					return
 				}
+				mime, data = m, d
 			}
-			if mime != "" && data != "" {
-				out = append(out, map[string]any{
-					"type":     "image",
-					"mimeType": mime,
-					"data":     data,
-				})
+			if mime == "" || data == "" {
+				partErr = errors.New("image content block is missing base64 data or mime_type")
+				return
 			}
+			out = append(out, map[string]any{
+				"type":     "image",
+				"mimeType": mime,
+				"data":     data,
+			})
 		case "image_url":
 			urlStr := strings.TrimSpace(firstNonEmptyStr(p.Get("image_url.url").String(), p.Get("url").String()))
-			if m, d, ok := splitDataURL(urlStr); ok {
-				out = append(out, map[string]any{
-					"type":     "image",
-					"mimeType": m,
-					"data":     d,
-				})
+			m, d, ok := splitDataURL(urlStr)
+			if !ok {
+				partErr = errors.New("external image URLs are not supported by Google AI Ultra; supply base64 data: URIs")
+				return
 			}
+			out = append(out, map[string]any{
+				"type":     "image",
+				"mimeType": m,
+				"data":     d,
+			})
 		default:
 			if txt := extractStepText(p); txt != "" {
 				out = append(out, map[string]any{"type": "text", "text": txt})
@@ -436,14 +499,17 @@ func extractUserOrToolContent(node gjson.Result) []map[string]any {
 	if node.IsArray() {
 		node.ForEach(func(_, item gjson.Result) bool {
 			appendPart(item)
-			return true
+			return partErr == nil
 		})
 	} else if node.IsObject() {
 		appendPart(node)
 	} else {
 		out = append(out, map[string]any{"type": "text", "text": node.Raw})
 	}
-	return out
+	if partErr != nil {
+		return nil, partErr
+	}
+	return out, nil
 }
 
 func splitDataURL(u string) (mime string, data string, ok bool) {
@@ -563,8 +629,6 @@ type assembledStep struct {
 	argsObj   map[string]any
 }
 
-// StreamAssembler tracks raw Google Interactions SSE events, restores public alias model names,
-// captures signed thought groups for ThoughtReplayCache, and assembles complete non-streaming Interactions payloads.
 type StreamAssembler struct {
 	publicModelID string
 	sentCreated   bool
@@ -583,7 +647,6 @@ func NewStreamAssembler(publicModelID string) *StreamAssembler {
 	}
 }
 
-// ProcessRawEvent records one raw Google Interactions event and returns 1 or 2 SSE frames ready for CPA's host translator.
 func (a *StreamAssembler) ProcessRawEvent(raw json.RawMessage) [][]byte {
 	root := gjson.ParseBytes(raw)
 	if !root.Exists() {
@@ -677,16 +740,21 @@ func (a *StreamAssembler) Usage() UsageMetrics {
 	return a.usage
 }
 
-// CommitThoughtSignatures stores any signed thought groups preceding function_call steps into ThoughtReplayCache.
+// CommitThoughtSignatures stores ordered signed thought groups preceding parallel or successive function_call steps.
 func (a *StreamAssembler) CommitThoughtSignatures(scope CacheScope, cache *ThoughtReplayCache, now time.Time) {
-	if cache == nil || len(a.steps) == 0 {
+	if cache == nil || strings.TrimSpace(scope.CallerScope) == "" || len(a.steps) == 0 {
 		return
 	}
 	ordered := a.orderedSteps()
 	var currentThoughts []SignedThoughtBlock
+	sawCallAfterThoughts := false
 	for _, st := range ordered {
 		switch st.stepType {
 		case "thought":
+			if sawCallAfterThoughts {
+				currentThoughts = nil
+				sawCallAfterThoughts = false
+			}
 			if sig := st.signature.String(); sig != "" {
 				currentThoughts = append(currentThoughts, SignedThoughtBlock{
 					Thinking:  st.text.String(),
@@ -695,13 +763,13 @@ func (a *StreamAssembler) CommitThoughtSignatures(scope CacheScope, cache *Thoug
 			}
 		case "function_call":
 			if len(currentThoughts) > 0 && st.id != "" {
+				sawCallAfterThoughts = true
 				cache.Store(scope, st.id, st.name, st.resolvedArguments(), currentThoughts, now)
 			}
 		}
 	}
 }
 
-// BuildNonStreamJSON produces a complete ordered Interactions JSON object compatible with all CPA translators.
 func (a *StreamAssembler) BuildNonStreamJSON(piRes pibridge.StreamChatResult) []byte {
 	id := a.interactionID
 	if piRes.ResponseID != "" {
@@ -732,7 +800,6 @@ func (a *StreamAssembler) BuildNonStreamJSON(piRes pibridge.StreamChatResult) []
 			stepMap := map[string]any{"type": "thought"}
 			if txt != "" {
 				textParts := []map[string]any{{"type": "text", "text": txt}}
-				// Populate both content and summary so OpenAI, Responses, Claude, and native Interactions translators read it cleanly.
 				stepMap["content"] = textParts
 				stepMap["summary"] = textParts
 			}
