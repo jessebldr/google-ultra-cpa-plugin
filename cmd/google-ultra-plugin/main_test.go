@@ -94,7 +94,7 @@ func TestModeTransitionsProjectionsExecutionQuotaUIAndPanicContainment(t *testin
 	hostFiles := make(map[string][]byte)
 	activeCPAAuths := make(map[string]pluginapi.AuthData)
 
-	hostCallOverride = func(method string, req []byte) ([]byte, error) {
+	setHostCallOverride(func(method string, req []byte) ([]byte, error) {
 		switch method {
 		case pluginabi.MethodHostAuthList:
 			hostMu.Lock()
@@ -146,8 +146,8 @@ func TestModeTransitionsProjectionsExecutionQuotaUIAndPanicContainment(t *testin
 			return okEnvelope(pluginapi.HostAuthSaveResponse{Name: s.Name})
 		}
 		return okEnvelope(struct{}{})
-	}
-	defer func() { hostCallOverride = nil }()
+	})
+	defer func() { setHostCallOverride(nil) }()
 
 	root := t.TempDir()
 	vaultDir := filepath.Join(root, "vault")
@@ -370,7 +370,7 @@ func TestControllerProxyReloadFailedReconcileStaleEpochOverlapAndGlobs(t *testin
 	ctrl = newPluginController()
 	defer func() {
 		ctrl.QuiesceAndStop()
-		hostCallOverride = nil
+		setHostCallOverride(nil)
 	}()
 
 	// 1. Dynamic host proxy changes and removal take effect cleanly.
@@ -446,7 +446,7 @@ func TestControllerProxyReloadFailedReconcileStaleEpochOverlapAndGlobs(t *testin
 	var saveAttempts atomic.Int32
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	hostCallOverride = func(method string, _ []byte) ([]byte, error) {
+	setHostCallOverride(func(method string, _ []byte) ([]byte, error) {
 		if method == pluginabi.MethodHostAuthSave {
 			if saveAttempts.Add(1) == 1 {
 				close(entered)
@@ -455,7 +455,7 @@ func TestControllerProxyReloadFailedReconcileStaleEpochOverlapAndGlobs(t *testin
 			return nil, errors.New("simulated save failure")
 		}
 		return okEnvelope(struct{}{})
-	}
+	})
 	errCh1 := make(chan error, 1)
 	errCh2 := make(chan error, 1)
 	go func() { errCh1 <- ctrl.ReconcileCPAProjectionsNow() }()

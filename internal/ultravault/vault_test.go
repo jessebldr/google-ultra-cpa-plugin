@@ -224,4 +224,36 @@ func TestVaultReloginRollbackInvalidCatalogAndMonotonicCooldown(t *testing.T) {
 	if parked.CooldownUntil < now.Add(24*time.Hour).Unix() || parked.CooldownReason != "monthly_quota" {
 		t.Fatalf("expected 15-day monthly_quota park preserved, got until=%d reason=%s", parked.CooldownUntil, parked.CooldownReason)
 	}
+
+	// Sink-level write protection: symlinking vault/accounts into HostAuthDir or auto-adoption into HostAuthDir must fail closed!
+	hostAuths := filepath.Join(h, "cpa-auths")
+	_ = os.MkdirAll(hostAuths, 0o700)
+	subVaultRoot := filepath.Join(h, "sub-vault")
+	_ = os.MkdirAll(subVaultRoot, 0o700)
+	if runtime.GOOS != "windows" {
+		if os.Symlink(hostAuths, filepath.Join(subVaultRoot, "accounts")) == nil {
+			vSub := NewVault(ResolveConfig(Options{
+				VaultDir:    subVaultRoot,
+				HostAuthDir: hostAuths,
+				HomeDir:     h,
+			}))
+			if _, err := vSub.SaveLogin(SaveLoginInput{Credential: fixtureCred("sub", now.Add(time.Hour).UnixMilli(), "")}, now); err == nil {
+				t.Fatal("expected SaveLogin to reject symlinked vault/accounts pointing to HostAuthDir")
+			}
+		}
+	}
+
+	vAdopt := NewVault(ResolveConfig(Options{
+		VaultDir:     filepath.Join(hostAuths, "private"),
+		PiAuthPath:   auth,
+		SyncNativePi: &syncOn,
+		HomeDir:      h,
+	}))
+	vAdopt.SetHostProbeFunc(func() {
+		_ = vAdopt.SetHostAuthDir(hostAuths)
+	})
+	snapAdopt, err := vAdopt.Snapshot(now)
+	if err != nil || len(snapAdopt.Accounts) != 0 {
+		t.Fatalf("expected Snapshot not to auto-adopt Pi credentials into overlapping HostAuthDir, got %+v err=%v", snapAdopt, err)
+	}
 }

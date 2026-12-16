@@ -24,18 +24,26 @@ type wireEnvelope struct {
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
-func writeFrame(w io.Writer, msg any) error {
+func encodeFrame(msg any) ([]byte, error) {
 	payload, err := json.Marshal(msg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(payload) > maxFrameBytes {
-		return fmt.Errorf("frame size %d exceeds %d limit", len(payload), maxFrameBytes)
+		return nil, fmt.Errorf("frame size %d exceeds %d limit", len(payload), maxFrameBytes)
 	}
 	buf := make([]byte, 8+len(payload))
 	copy(buf[:4], frameMagic[:])
 	binary.BigEndian.PutUint32(buf[4:8], uint32(len(payload)))
 	copy(buf[8:], payload)
+	return buf, nil
+}
+
+func writeFrame(w io.Writer, msg any) error {
+	buf, err := encodeFrame(msg)
+	if err != nil {
+		return err
+	}
 	_, err = w.Write(buf)
 	return err
 }

@@ -493,6 +493,13 @@ async function handleRequest(msg) {
       return { aborted: Boolean(ctrl) };
     }
 
+    case "abort_all_streams": {
+      const count = activeStreams.size;
+      for (const ctrl of activeStreams.values()) ctrl.abort();
+      activeStreams.clear();
+      return { aborted_count: count };
+    }
+
     case "shutdown": {
       shuttingDown = true;
       for (const ctrl of activeStreams.values()) ctrl.abort();

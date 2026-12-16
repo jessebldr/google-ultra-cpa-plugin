@@ -518,12 +518,29 @@ func (w *Worker) call(ctx context.Context, op string, params any, onEvent func(w
 }
 
 func (w *Worker) sendFrameIfContextLive(ctx context.Context, env wireEnvelope) error {
+	// Pre-encode the entire binary GUP1 frame before acquiring writeMu so zero json.Marshal work
+	// sits between the final ctx.Err() check and the atomic write to w.stdin!
+	buf, err := encodeFrame(env)
+	if err != nil {
+		return err
+	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return writeFrame(w.stdin, env)
+	_, err = w.stdin.Write(buf)
+	return err
+}
+
+func (w *Worker) AbortAllStreams() {
+	if !w.Alive() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var ack map[string]any
+	_ = w.call(ctx, "abort_all_streams", map[string]any{}, nil, &ack)
 }
 
 func (w *Worker) sendFrame(env wireEnvelope) error {
@@ -807,6 +824,21 @@ func (p *Pool) Acquire(ctx context.Context, nodePath, pkgDir string, revision in
 		go func(wk *Worker) { _ = wk.Close(16 * time.Second) }(old)
 	}
 	return created, nil
+}
+
+// AbortAllStreams immediately aborts in-flight stream_chat calls across all warm workers (e.g. on Mode B -> Mode A transition).
+func (p *Pool) AbortAllStreams() {
+	p.mu.Lock()
+	active := make([]*Worker, 0, len(p.workers))
+	for _, w := range p.workers {
+		if w.Alive() {
+			active = append(active, w)
+		}
+	}
+	p.mu.Unlock()
+	for _, w := range active {
+		go w.AbortAllStreams()
+	}
 }
 
 // QuiesceAndStop closes admission, waits for any in-flight worker starts to finish,

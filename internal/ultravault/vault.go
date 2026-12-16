@@ -163,24 +163,47 @@ func ResolveConfig(opts Options) Config {
 	}
 }
 
-// ValidateNonOverlappingPaths rejects configurations where VaultDir or native Pi files overlap CPA's auth-dir,
-// resolving symlinks on any existing ancestor directories so symlinked paths inside auth-dir cannot bypass the check.
+// ValidateNonOverlappingPaths rejects configurations where VaultDir, Vault subdirectories (including symlinks),
+// or native Pi files overlap CPA's auth-dir.
 func (c Config) ValidateNonOverlappingPaths() error {
 	if c.HostAuthDir == "" {
 		return nil
 	}
 	hostClean := canonicalPathWithExistingAncestors(c.HostAuthDir)
-	if c.VaultDir != "" && pathsOverlap(hostClean, canonicalPathWithExistingAncestors(c.VaultDir)) {
-		return fmt.Errorf("vault_dir %q must not overlap CLIProxyAPI auth-dir %q", c.VaultDir, c.HostAuthDir)
+	for _, vPath := range []string{
+		c.VaultDir,
+		filepath.Join(c.VaultDir, "accounts"),
+		filepath.Join(c.VaultDir, "state.json"),
+		filepath.Join(c.VaultDir, "ipc"),
+		filepath.Join(c.VaultDir, "pi-runtime"),
+	} {
+		if c.VaultDir != "" && pathsOverlap(hostClean, canonicalPathWithExistingAncestors(vPath)) {
+			return fmt.Errorf("vault path %q must not overlap CLIProxyAPI auth-dir %q", vPath, c.HostAuthDir)
+		}
 	}
 	for _, p := range []struct{ name, val string }{
 		{"pi_auth_path", c.PiAuthPath},
 		{"pi_signed_in_path", c.PiSignedInPath},
 		{"pi_models_store_path", c.PiModelsStorePath},
 	} {
-		if p.val != "" && isSubpath(hostClean, canonicalPathWithExistingAncestors(p.val)) {
+		if p.val != "" && pathsOverlap(hostClean, canonicalPathWithExistingAncestors(p.val)) {
 			return fmt.Errorf("%s %q must not reside inside CLIProxyAPI auth-dir %q", p.name, p.val, c.HostAuthDir)
 		}
+	}
+	return nil
+}
+
+func (c Config) validateTargetFile(targetPath string) error {
+	if err := c.ValidateNonOverlappingPaths(); err != nil {
+		return err
+	}
+	if c.HostAuthDir == "" || strings.TrimSpace(targetPath) == "" {
+		return nil
+	}
+	hostClean := canonicalPathWithExistingAncestors(c.HostAuthDir)
+	targetClean := canonicalPathWithExistingAncestors(targetPath)
+	if pathsOverlap(hostClean, targetClean) {
+		return fmt.Errorf("refusing to write private state %q inside CLIProxyAPI auth-dir %q", targetPath, c.HostAuthDir)
 	}
 	return nil
 }
@@ -404,12 +427,35 @@ type RotationSignal struct {
 
 // Vault is the single authoritative owner of Google AI Ultra accounts across Mode A and Mode B.
 type Vault struct {
-	mu  sync.Mutex
-	cfg Config
+	mu              sync.Mutex
+	cfg             Config
+	ensureHostKnown func()
 }
 
 func NewVault(cfg Config) *Vault {
 	return &Vault{cfg: cfg}
+}
+
+func (v *Vault) SetHostProbeFunc(fn func()) {
+	v.mu.Lock()
+	v.ensureHostKnown = fn
+	v.mu.Unlock()
+}
+
+func (v *Vault) CurrentProjectionEpoch() uint64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.loadStateLocked().ProjectionEpoch
+}
+
+func (v *Vault) ensureHostDiscovered() {
+	v.mu.Lock()
+	need := v.cfg.HostAuthDir == "" && v.ensureHostKnown != nil
+	fn := v.ensureHostKnown
+	v.mu.Unlock()
+	if need && fn != nil {
+		fn()
+	}
 }
 
 func (v *Vault) Config() Config {
@@ -469,6 +515,7 @@ func (v *Vault) EndpointBridgeEnabled() bool {
 }
 
 func (v *Vault) SetRuntimeToggles(endpointBridge *bool, autoRotate *bool, now time.Time) (Snapshot, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
@@ -497,6 +544,7 @@ func (v *Vault) SetRuntimeToggles(endpointBridge *bool, autoRotate *bool, now ti
 }
 
 func (v *Vault) Snapshot(now time.Time) (Snapshot, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
@@ -618,6 +666,7 @@ func (v *Vault) CommitRefreshCAS(accountID string, expectedGeneration uint64, up
 
 // SaveLogin stores a newly completed login or imported credential, incrementing GrantGeneration when updating an account.
 func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
@@ -748,10 +797,15 @@ func (v *Vault) SaveLogin(input SaveLoginInput, now time.Time) (AccountSummary, 
 }
 
 func (v *Vault) ActivateInPi(accountID string, modelsCatalog json.RawMessage, reason string, now time.Time) (AccountSummary, error) {
+	v.ensureHostDiscovered()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now = now.UTC()
 	accountID = strings.TrimSpace(accountID)
+
+	if err := v.cfg.ValidateNonOverlappingPaths(); err != nil {
+		return AccountSummary{}, err
+	}
 
 	if v.cfg.SyncNativePiExplicit != nil && !*v.cfg.SyncNativePiExplicit {
 		return AccountSummary{}, errors.New("sync_native_pi is disabled in configuration")
@@ -1228,6 +1282,10 @@ func (v *Vault) reconcileLocked(now time.Time) ([]Account, State, error) {
 	}
 	st := v.loadStateLocked()
 
+	// Never auto-adopt or mirror credentials into an invalid/overlapping vault or Pi destination.
+	if v.cfg.ValidateNonOverlappingPaths() != nil {
+		return accounts, st, nil
+	}
 	if !v.syncPiActiveLocked(st) || strings.TrimSpace(v.cfg.PiAuthPath) == "" {
 		return accounts, st, nil
 	}
@@ -1372,6 +1430,19 @@ func (v *Vault) adoptOrHarvestLiveGrantLocked(accounts []Account, st *State, liv
 func (v *Vault) projectToNativePiLocked(st *State, target Account, supersededThumb string, modelsCatalog json.RawMessage, reason string, now time.Time) error {
 	if strings.TrimSpace(v.cfg.PiAuthPath) == "" {
 		return errors.New("pi_auth_path is not configured")
+	}
+	if err := v.cfg.validateTargetFile(v.cfg.PiAuthPath); err != nil {
+		return err
+	}
+	if v.cfg.PiSignedInPath != "" {
+		if err := v.cfg.validateTargetFile(v.cfg.PiSignedInPath); err != nil {
+			return err
+		}
+	}
+	if len(bytes.TrimSpace(modelsCatalog)) > 0 && v.cfg.PiModelsStorePath != "" {
+		if err := v.cfg.validateTargetFile(v.cfg.PiModelsStorePath); err != nil {
+			return err
+		}
 	}
 	signedAt := target.SignedInAt
 	if signedAt <= 0 {
@@ -1604,12 +1675,16 @@ func (v *Vault) loadAccountsLocked() ([]Account, error) {
 }
 
 func (v *Vault) writeAccountLocked(a Account) error {
+	target := filepath.Join(v.accountsDirLocked(), a.ID+".json")
+	if err := v.cfg.validateTargetFile(target); err != nil {
+		return err
+	}
 	raw, err := json.MarshalIndent(a, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	return AtomicWritePrivate(filepath.Join(v.accountsDirLocked(), a.ID+".json"), raw)
+	return AtomicWritePrivate(target, raw)
 }
 
 func (v *Vault) loadStateLocked() State {
@@ -1625,6 +1700,10 @@ func (v *Vault) loadStateLocked() State {
 }
 
 func (v *Vault) writeStateLocked(st State) error {
+	target := v.statePathLocked()
+	if err := v.cfg.validateTargetFile(target); err != nil {
+		return err
+	}
 	if len(st.Activations) > maxActivationHistory {
 		st.Activations = st.Activations[len(st.Activations)-maxActivationHistory:]
 	}
@@ -1633,7 +1712,7 @@ func (v *Vault) writeStateLocked(st State) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	return AtomicWritePrivate(v.statePathLocked(), raw)
+	return AtomicWritePrivate(target, raw)
 }
 
 func currentActivationStartMs(st State, accountID string) int64 {

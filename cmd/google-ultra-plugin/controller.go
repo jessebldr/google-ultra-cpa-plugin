@@ -85,6 +85,7 @@ type pluginController struct {
 	reconcileReqGen      atomic.Uint64
 	reconcileDoneGen     atomic.Uint64
 	reconcileWakeRunning atomic.Bool
+	probeMu              sync.Mutex
 
 	quotaMu          sync.Mutex
 	quotaCache       map[string]quotaCacheEntry
@@ -122,6 +123,7 @@ func newPluginController() *pluginController {
 		stateToLogin:     make(map[string]string),
 	}
 	c.cfgSnap.Store(&def)
+	v.SetHostProbeFunc(c.ProbeHostConfig)
 	c.pool = pibridge.NewPool(filepath.Join(vaultCfg.VaultDir, "ipc"), func(accountID string, grantGeneration uint64, updated ultravault.PiCredential) error {
 		committed, err := c.vault.CommitRefreshCAS(accountID, grantGeneration, updated, clockNow())
 		if err != nil {
@@ -202,14 +204,6 @@ func (c *pluginController) ApplyConfig(configYAML []byte) error {
 	c.rotateBridgeEpoch(bridgeOn, false)
 	c.ensureAutoRotateMonitor()
 
-	// Probe live host AuthDir & ProxyURL asynchronously right after lifecycle apply when loaded inside CPA.
-	if hostAPI.Load() != nil {
-		go func() {
-			defer recoverGoroutine("probe_host_config")
-			c.ProbeHostConfig()
-		}()
-	}
-
 	if next.AutoBootstrapPi && c.bootstrapOnce.CompareAndSwap(false, true) {
 		go func() {
 			defer recoverGoroutine("auto_bootstrap_pi")
@@ -254,11 +248,27 @@ func (c *pluginController) NoteHostConfig(host pluginapi.HostConfigSummary) {
 // ProbeHostConfig triggers a zero-write auth.parse callback via host.auth.save so CPA supplies
 // its current HostConfigSummary (AuthDir + ProxyURL) before any vault write or after a host config reload.
 // Because auth.parse returns an intentional sentinel error for host_probe, CPA aborts before os.WriteFile.
+// ProbeHostConfig discovers CPA's live HostConfigSummary (AuthDir + ProxyURL) using a random
+// 128-bit nonce probe filename serialized with projection reconciliation so zero probe files remain on disk.
 func (c *pluginController) ProbeHostConfig() {
 	if hostAPI.Load() == nil {
 		return
 	}
-	probeName := "." + providerName + "-hostprobe.json"
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+	c.probeHostConfigLocked()
+}
+
+func (c *pluginController) probeHostConfigLocked() {
+	if hostAPI.Load() == nil {
+		return
+	}
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+
+	var rnd [16]byte
+	_, _ = cryptorand.Read(rnd[:])
+	probeName := fmt.Sprintf(".%s-hostprobe-%s.json", providerName, hex.EncodeToString(rnd[:]))
 	probeDoc, _ := json.Marshal(map[string]any{
 		"type":       providerName,
 		"host_probe": true,
@@ -267,8 +277,14 @@ func (c *pluginController) ProbeHostConfig() {
 		Name: probeName,
 		JSON: probeDoc,
 	})
-	_, _ = hostCall(pluginabi.MethodHostAuthSave, req)
-	if authDir := strings.TrimSpace(c.ConfigSnapshot().HostAuthDir); authDir != "" {
+	var saved pluginapi.HostAuthSaveResponse
+	_ = callHostJSON(pluginabi.MethodHostAuthSave, req, &saved)
+	if savedPath := strings.TrimSpace(saved.Path); savedPath != "" {
+		_ = os.Remove(savedPath)
+		if c.ConfigSnapshot().HostAuthDir == "" {
+			c.NoteHostConfig(pluginapi.HostConfigSummary{AuthDir: filepath.Dir(savedPath)})
+		}
+	} else if authDir := strings.TrimSpace(c.ConfigSnapshot().HostAuthDir); authDir != "" {
 		_ = os.Remove(filepath.Join(authDir, probeName))
 	}
 }
@@ -347,6 +363,9 @@ func (c *pluginController) rotateBridgeEpoch(bridgeOn bool, markQuiesced bool) {
 
 	if (!bridgeOn || markQuiesced) && prevCancel != nil {
 		prevCancel()
+	}
+	if !bridgeOn || markQuiesced {
+		c.pool.AbortAllStreams()
 	}
 }
 
@@ -572,7 +591,7 @@ func (c *pluginController) spawnReconcileWorker() {
 // ReconcileCPAProjectionsNow runs serialized projection reconciliation passes until reconcileDoneGen catches up with reconcileReqGen.
 // Failed passes are NEVER marked complete so overlapping and subsequent callers observe and retry the failure.
 func (c *pluginController) ReconcileCPAProjectionsNow() error {
-	if hostAPI.Load() == nil && hostCallOverride == nil {
+	if hostAPI.Load() == nil && getHostCallOverride() == nil {
 		return nil
 	}
 	target := c.reconcileReqGen.Add(1)
@@ -597,7 +616,7 @@ func (c *pluginController) ReconcileCPAProjectionsNow() error {
 
 func (c *pluginController) runOneProjectionPass() error {
 	if c.ConfigSnapshot().HostAuthDir == "" && hostAPI.Load() != nil {
-		c.ProbeHostConfig()
+		c.probeHostConfigLocked()
 	}
 	now := clockNow()
 
@@ -714,10 +733,14 @@ func (c *pluginController) runOneProjectionPass() error {
 }
 
 func isOurHostEntry(entry pluginapi.HostAuthFileEntry) bool {
+	base := strings.ToLower(filepath.Base(entry.Name))
+	if strings.Contains(base, "-hostprobe-") || strings.HasPrefix(base, "."+providerName+"-hostprobe") {
+		return false
+	}
 	if strings.EqualFold(entry.Provider, providerName) || strings.EqualFold(entry.Type, providerName) {
 		return true
 	}
-	return strings.HasPrefix(strings.ToLower(filepath.Base(entry.Name)), providerName+"-")
+	return strings.HasPrefix(base, providerName+"-")
 }
 
 func (c *pluginController) FetchAccountQuota(ctx context.Context, accountID string, forceRefresh bool) ultratelemetry.AccountQuota {

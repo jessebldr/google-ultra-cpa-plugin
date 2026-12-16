@@ -88,7 +88,11 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	ctrl.NoteHostConfig(req.Host)
+	hostSummary := req.Host
+	if strings.TrimSpace(hostSummary.AuthDir) == "" && strings.TrimSpace(req.Path) != "" {
+		hostSummary.AuthDir = filepath.Dir(strings.TrimSpace(req.Path))
+	}
+	ctrl.NoteHostConfig(hostSummary)
 
 	if isHostProbeDoc(req.RawJSON) {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
@@ -124,8 +128,9 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 	if err != nil || acc == nil {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: true})
 	}
-	// If an older or un-epoched projection was restored on disk and disagrees with the vault, rewrite it asynchronously!
-	if doc.Disabled != acc.Disabled || doc.ProjectionEpoch == 0 {
+	// If an older or un-epoched projection was restored on disk and lags behind the vault, rewrite it asynchronously!
+	curEpoch := ctrl.vault.CurrentProjectionEpoch()
+	if doc.Disabled != acc.Disabled || doc.ProjectionEpoch == 0 || (curEpoch > 0 && doc.ProjectionEpoch < curEpoch) {
 		ctrl.ScheduleProjectionReconcile()
 	}
 

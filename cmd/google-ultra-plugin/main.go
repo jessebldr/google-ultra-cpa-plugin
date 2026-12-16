@@ -44,6 +44,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -64,12 +65,26 @@ const (
 var pluginVersion = "dev"
 
 var (
-	hostAPI          atomic.Pointer[C.cliproxy_host_api]
-	hostCallOverride func(method string, request []byte) ([]byte, error)
-	clockNow         = func() time.Time { return time.Now().UTC() }
-	ctrl             = newPluginController()
-	handleMethodFunc = handleMethod
+	hostAPI            atomic.Pointer[C.cliproxy_host_api]
+	hostCallOverrideMu sync.RWMutex
+	hostCallOverrideFn func(method string, request []byte) ([]byte, error)
+	clockNow           = func() time.Time { return time.Now().UTC() }
+	ctrl               = newPluginController()
+	handleMethodFunc   = handleMethod
 )
+
+func setHostCallOverride(fn func(method string, request []byte) ([]byte, error)) {
+	hostCallOverrideMu.Lock()
+	hostCallOverrideFn = fn
+	hostCallOverrideMu.Unlock()
+}
+
+func getHostCallOverride() func(method string, request []byte) ([]byte, error) {
+	hostCallOverrideMu.RLock()
+	fn := hostCallOverrideFn
+	hostCallOverrideMu.RUnlock()
+	return fn
+}
 
 type pluginStatusError struct {
 	status            int
@@ -353,8 +368,8 @@ func handleManagement(raw []byte) ([]byte, error) {
 }
 
 func hostCall(method string, request []byte) ([]byte, error) {
-	if hostCallOverride != nil {
-		return hostCallOverride(method, request)
+	if fn := getHostCallOverride(); fn != nil {
+		return fn(method, request)
 	}
 	api := hostAPI.Load()
 	if api == nil || api.call == nil {
