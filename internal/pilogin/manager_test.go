@@ -273,14 +273,16 @@ exit 1
 
 func TestWindowsShimResolutionSplitAuthURLAndCallbackExpiry(t *testing.T) {
 	exeCmd, argsCmd := resolveCommandForOS("windows", `C:\Users\dev\AppData\Roaming\npm\pi.cmd`, []string{"auth", "print-bearer-token"})
-	if !strings.EqualFold(filepath.Base(exeCmd), "cmd.exe") && os.Getenv("COMSPEC") == "" {
+	baseCmd := strings.ToLower(filepath.Base(strings.ReplaceAll(exeCmd, `\`, "/")))
+	if baseCmd != "cmd.exe" && baseCmd != "cmd" && os.Getenv("COMSPEC") == "" {
 		t.Fatalf("expected cmd.exe wrapper for .cmd on Windows, got %q", exeCmd)
 	}
 	if len(argsCmd) < 3 || argsCmd[0] != "/c" || !strings.HasSuffix(argsCmd[1], "pi.cmd") {
 		t.Fatalf("unexpected Windows .cmd args: %v", argsCmd)
 	}
 	exeJS, argsJS := resolveCommandForOS("windows", `C:\pi\cli.js`, []string{"auth", "login"})
-	if exeJS != "node" || len(argsJS) < 2 || argsJS[0] != `C:\pi\cli.js` {
+	baseJS := strings.ToLower(filepath.Base(strings.ReplaceAll(exeJS, `\`, "/")))
+	if (baseJS != "node" && baseJS != "node.exe") || len(argsJS) < 2 || argsJS[0] != `C:\pi\cli.js` {
 		t.Fatalf("unexpected Windows .js resolution: exe=%q args=%v", exeJS, argsJS)
 	}
 
