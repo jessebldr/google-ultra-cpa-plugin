@@ -123,7 +123,7 @@ func newPluginController() *pluginController {
 		stateToLogin:     make(map[string]string),
 	}
 	c.cfgSnap.Store(&def)
-	v.SetHostProbeFunc(c.ProbeHostConfig)
+	v.SetHostProbeFunc(func() bool { return hostAPI.Load() != nil }, c.ProbeHostConfig)
 	c.pool = pibridge.NewPool(filepath.Join(vaultCfg.VaultDir, "ipc"), func(accountID string, grantGeneration uint64, updated ultravault.PiCredential) error {
 		committed, err := c.vault.CommitRefreshCAS(accountID, grantGeneration, updated, clockNow())
 		if err != nil {
@@ -246,17 +246,8 @@ func (c *pluginController) NoteHostConfig(host pluginapi.HostConfigSummary) {
 // its current HostConfigSummary (AuthDir + ProxyURL) before any vault write or after a host config reload.
 // Because auth.parse returns an intentional sentinel error for host_probe, CPA aborts before os.WriteFile.
 // ProbeHostConfig discovers CPA's live HostConfigSummary (AuthDir + ProxyURL) using a random
-// 128-bit nonce probe filename serialized with projection reconciliation so zero probe files remain on disk.
+// 128-bit nonce probe filename serialized ONLY on probeMu (never reconcileMu) so mid-reconcile reloads cannot deadlock.
 func (c *pluginController) ProbeHostConfig() {
-	if hostAPI.Load() == nil {
-		return
-	}
-	c.reconcileMu.Lock()
-	defer c.reconcileMu.Unlock()
-	c.probeHostConfigLocked()
-}
-
-func (c *pluginController) probeHostConfigLocked() {
 	if hostAPI.Load() == nil {
 		return
 	}
@@ -296,7 +287,7 @@ func (c *pluginController) ValidateStorageSafety() error {
 	if hostAPI.Load() != nil && !c.vault.IsHostAuthVerified() {
 		c.ProbeHostConfig()
 	}
-	return c.vault.Config().ValidateNonOverlappingPaths()
+	return c.vault.CheckStorageAllowed()
 }
 
 func (c *pluginController) isQuiesced() bool {
@@ -619,7 +610,7 @@ func (c *pluginController) ReconcileCPAProjectionsNow() error {
 
 func (c *pluginController) runOneProjectionPass() error {
 	if hostAPI.Load() != nil && !c.vault.IsHostAuthVerified() {
-		c.probeHostConfigLocked()
+		c.ProbeHostConfig()
 	}
 	now := clockNow()
 

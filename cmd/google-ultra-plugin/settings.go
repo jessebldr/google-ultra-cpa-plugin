@@ -118,11 +118,7 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 	}
 
 	var hostRoot struct {
-		AuthDir  string `yaml:"auth-dir"`
 		ProxyURL string `yaml:"proxy-url"`
-		OAuth    struct {
-			AuthDir string `yaml:"auth-dir"`
-		} `yaml:"oauth"`
 		Requests struct {
 			ProxyURL string `yaml:"proxy-url"`
 		} `yaml:"requests"`
@@ -134,15 +130,9 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 		return prev, fmt.Errorf("invalid plugin configuration YAML: %w", err)
 	}
 
-	_, isFullHostConfig := rootMap["plugins"]
-	if isFullHostConfig {
-		// Accept auth-dir and proxy-url ONLY from a full root CPA config, never from a plugin subsection key.
-		if authDir := firstNonEmptyTrim(hostRoot.OAuth.AuthDir, hostRoot.AuthDir); authDir != "" {
-			next.HostAuthDir = authDir
-		}
-		next.HostProxyURL = firstNonEmptyTrim(hostRoot.Requests.ProxyURL, hostRoot.ProxyURL)
-	}
-
+	// Never parse or trust auth-dir from YAML (preventing nested plugin-subsection spoofing);
+	// authoritative HostAuthDir is established exclusively through live CPA host callbacks.
+	_, hasPluginsBlock := rootMap["plugins"]
 	var update rawPluginSettings
 	foundNested := false
 	for _, key := range []string{pluginID, "google_ultra_cpa", "google-ultra"} {
@@ -152,12 +142,19 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 			break
 		}
 	}
-	if !foundNested && !isFullHostConfig {
-		var direct rawPluginSettings
-		if err := yaml.Unmarshal(configYAML, &direct); err != nil {
-			return prev, fmt.Errorf("invalid %s configuration YAML: %w", pluginID, err)
-		}
+	// If rootMap also contains direct plugin keys alongside a nested block, direct plugin keys take precedence.
+	var direct rawPluginSettings
+	if err := yaml.Unmarshal(configYAML, &direct); err != nil && !hasPluginsBlock {
+		return prev, fmt.Errorf("invalid %s configuration YAML: %w", pluginID, err)
+	}
+	if !foundNested {
 		update = direct
+	} else if !direct.isZero() {
+		update = overlayRawPluginSettings(update, direct)
+	}
+
+	if hasPluginsBlock && direct.isZero() {
+		next.HostProxyURL = firstNonEmptyTrim(hostRoot.Requests.ProxyURL, hostRoot.ProxyURL)
 	}
 
 	if update.EndpointBridge != nil {
@@ -248,6 +245,73 @@ func parseAndValidateSettings(prev pluginConfigSnapshot, configYAML []byte) (plu
 		return prev, err
 	}
 	return next, nil
+}
+
+func overlayRawPluginSettings(base, over rawPluginSettings) rawPluginSettings {
+	if over.EndpointBridge != nil {
+		base.EndpointBridge = over.EndpointBridge
+	}
+	if over.AutoBootstrapPi != nil {
+		base.AutoBootstrapPi = over.AutoBootstrapPi
+	}
+	if over.PiNpmVersion != "" {
+		base.PiNpmVersion = over.PiNpmVersion
+	}
+	if over.PiPackageDir != "" {
+		base.PiPackageDir = over.PiPackageDir
+	}
+	if over.PiBinary != "" {
+		base.PiBinary = over.PiBinary
+	}
+	if over.NodeBinary != "" {
+		base.NodeBinary = over.NodeBinary
+	}
+	if over.NpmBinary != "" {
+		base.NpmBinary = over.NpmBinary
+	}
+	if over.VaultDir != "" {
+		base.VaultDir = over.VaultDir
+	}
+	if over.PiAuthPath != "" {
+		base.PiAuthPath = over.PiAuthPath
+	}
+	if over.PiSignedInPath != "" {
+		base.PiSignedInPath = over.PiSignedInPath
+	}
+	if over.PiModelsStorePath != "" {
+		base.PiModelsStorePath = over.PiModelsStorePath
+	}
+	if len(over.PiSessionGlobs) > 0 {
+		base.PiSessionGlobs = over.PiSessionGlobs
+	}
+	if over.SyncNativePi != nil {
+		base.SyncNativePi = over.SyncNativePi
+	}
+	if over.AutoRotate != nil {
+		base.AutoRotate = over.AutoRotate
+	}
+	if over.MinTokenInterval != "" {
+		base.MinTokenInterval = over.MinTokenInterval
+	}
+	if over.MaxTokenInterval != "" {
+		base.MaxTokenInterval = over.MaxTokenInterval
+	}
+	if over.PilotEndDate != "" {
+		base.PilotEndDate = over.PilotEndDate
+	}
+	if over.LoginBaseURL != "" {
+		base.LoginBaseURL = over.LoginBaseURL
+	}
+	if over.ProxyURL != "" {
+		base.ProxyURL = over.ProxyURL
+	}
+	if over.QuotaEndpointOverride != "" {
+		base.QuotaEndpointOverride = over.QuotaEndpointOverride
+	}
+	if over.InteractionsBaseURLOverride != "" {
+		base.InteractionsBaseURLOverride = over.InteractionsBaseURLOverride
+	}
+	return base
 }
 
 func isLoopbackTestURL(raw string) bool {

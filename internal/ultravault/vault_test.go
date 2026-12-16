@@ -249,11 +249,23 @@ func TestVaultReloginRollbackInvalidCatalogAndMonotonicCooldown(t *testing.T) {
 		SyncNativePi: &syncOn,
 		HomeDir:      h,
 	}))
-	vAdopt.SetHostProbeFunc(func() {
+	vAdopt.SetHostProbeFunc(func() bool { return true }, func() {
 		_ = vAdopt.SetHostAuthDir(hostAuths)
 	})
 	snapAdopt, err := vAdopt.Snapshot(now)
 	if err != nil || len(snapAdopt.Accounts) != 0 {
 		t.Fatalf("expected Snapshot not to auto-adopt Pi credentials into overlapping HostAuthDir, got %+v err=%v", snapAdopt, err)
+	}
+
+	// Non-empty foreign directory lacking .google-ultra-vault marker must be rejected!
+	foreignDir := filepath.Join(h, "foreign-nonempty")
+	_ = os.MkdirAll(foreignDir, 0o700)
+	_ = os.WriteFile(filepath.Join(foreignDir, "unrelated.txt"), []byte("user data"), 0o600)
+	vForeign := NewVault(ResolveConfig(Options{
+		VaultDir: foreignDir,
+		HomeDir:  h,
+	}))
+	if _, err := vForeign.SaveLogin(SaveLoginInput{Credential: fixtureCred("f", now.Add(time.Hour).UnixMilli(), "")}, now); err == nil {
+		t.Fatal("expected SaveLogin to refuse non-empty directory lacking .google-ultra-vault marker")
 	}
 }

@@ -384,26 +384,29 @@ func TestControllerProxyReloadFailedReconcileStaleEpochOverlapAndGlobs(t *testin
 		}
 	}
 
-	// 2. Overlapping vault_dir (direct or symlinked) inside CPA auth-dir is rejected, and plugin-subsection auth-dir hints cannot spoof HostAuthDir!
+	// 2. Overlapping vault_dir (direct or symlinked) inside CPA auth-dir is rejected, and nested YAML auth-dir hints never spoof HostAuthDir!
 	authsDir := filepath.Join(h, "auths")
 	_ = os.MkdirAll(authsDir, 0o700)
-	fullOverlapYAML := fmt.Sprintf("auth-dir: %q\nplugins:\n  configs:\n    google-ultra-cpa:\n      vault_dir: %q\n", authsDir, filepath.Join(authsDir, "private"))
-	if err := ctrl.ApplyConfig([]byte(fullOverlapYAML)); err == nil {
-		t.Fatal("expected vault_dir inside auth-dir to be rejected")
+	nestedSpoofYAML := fmt.Sprintf("auth-dir: %q\nplugins:\n  configs:\n    google-ultra-cpa:\n      vault_dir: %q\n", filepath.Join(h, "fake-hint"), filepath.Join(authsDir, "private"))
+	if err := ctrl.ApplyConfig([]byte(nestedSpoofYAML)); err != nil {
+		t.Fatal(err)
+	}
+	if gotHost := ctrl.ConfigSnapshot().HostAuthDir; gotHost != "" {
+		t.Fatalf("expected YAML auth-dir ignored until live host callback, got %q", gotHost)
+	}
+	ctrl.NoteHostConfig(pluginapi.HostConfigSummary{AuthDir: authsDir})
+	if err := ctrl.ValidateStorageSafety(); err == nil {
+		t.Fatal("expected vault_dir inside auth-dir to fail ValidateStorageSafety")
 	}
 	if runtime.GOOS != "windows" {
 		slink := filepath.Join(h, "slink-auths")
 		if os.Symlink(authsDir, slink) == nil {
-			slinkYAML := fmt.Sprintf("auth-dir: %q\nplugins:\n  configs:\n    google-ultra-cpa:\n      vault_dir: %q\n", authsDir, filepath.Join(slink, "private"))
-			if err := ctrl.ApplyConfig([]byte(slinkYAML)); err == nil {
-				t.Fatal("expected symlinked vault_dir inside auth-dir to be rejected")
+			_ = ctrl.ApplyConfig([]byte(fmt.Sprintf("vault_dir: %q\n", filepath.Join(slink, "private"))))
+			// Historical knownHostDirs remembers authsDir even before next NoteHostConfig!
+			if err := ctrl.ValidateStorageSafety(); err == nil {
+				t.Fatal("expected symlinked vault_dir inside knownHostDirs to fail ValidateStorageSafety")
 			}
 		}
-	}
-	// Plugin subsection auth-dir hint must NOT populate HostAuthDir!
-	_ = ctrl.ApplyConfig([]byte(fmt.Sprintf("auth-dir: %q\nvault_dir: %q\n", filepath.Join(h, "fake-hint"), filepath.Join(h, "vault"))))
-	if gotHost := ctrl.ConfigSnapshot().HostAuthDir; gotHost != "" {
-		t.Fatalf("expected plugin-subsection auth-dir hint ignored, got %q", gotHost)
 	}
 
 	// 3. UI B -> A toggle preserves default Pi session globs for autonomous rotation telemetry!

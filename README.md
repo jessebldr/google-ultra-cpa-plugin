@@ -91,7 +91,7 @@ plugins:
 | `pi_binary` | auto-detected | Explicit path to an existing `pi` CLI shim or JS entrypoint. |
 | `node_binary` | auto-detected | Explicit path to a `node` (`>= 22.19.0`) binary. |
 | `npm_binary` | auto-detected | Explicit path to an `npm` binary for 1-click bootstrap. |
-| `vault_dir` | `~/.config/google-ultra-cpa` | Private `0700` vault directory storing account credentials and managed Pi runtime files. |
+| `vault_dir` | `~/.local/share/google-ultra-cpa/vault` | Private `0700` vault directory storing account credentials, `.google-ultra-vault` ownership marker, and managed Pi runtime files. |
 | `sync_native_pi` | `true` in Mode A, `false` in Mode B | Projects the active account into local Pi `auth.json`, `signed-in.json`, and `models-store.json`. |
 | `pi_auth_path` | auto-detected (`~/.room-seats/pi-accounts/auth.json` or `~/.pi/agent/auth.json`) | Target Pi `auth.json` path (preserves symlinks and uses `proper-lockfile` `.lock` directories). |
 | `pi_session_globs` | auto-detected | Glob patterns for local Pi `.jsonl` session logs indexed into the 5-window telemetry table. |
