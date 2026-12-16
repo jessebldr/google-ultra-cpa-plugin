@@ -1,0 +1,88 @@
+{{define "refresh"}}<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4"/></svg>{{end}}
+<header data-sync="{{.Sync}}" data-now="{{date .Now}}">
+  <div class="brand">
+    <h1>Google AI Ultra</h1>
+    {{if .Runtime.Ready}}<span class="version"><i></i>Pi v{{.Runtime.PiVersion}}</span>
+    {{else if and .Runtime.NodeSupported .Runtime.NpmPath}}<button class="primary" data-act="install">{{.Text.install}}</button>
+    {{else}}<span class="warning">{{.Text.needNode}}</span>{{end}}
+  </div>
+  <div class="seg" role="group" aria-label="{{.Text.mode}}">
+    <button aria-pressed="{{not .Bridge}}" data-act="direct">{{.Text.direct}}</button>
+    <button aria-pressed="{{.Bridge}}" data-act="bridge">{{.Text.bridge}}</button>
+  </div>
+  <div class="tools">
+    {{if .Runtime.Ready}}<button data-act="login" class="primary"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>{{.Text.add}}</button>{{end}}
+    <button data-act="import">{{.Text.import}}</button>
+    <button data-act="refresh" title="{{.Text.refresh}}" aria-label="{{.Text.refresh}}">{{template "refresh"}}</button>
+  </div>
+</header>
+<div class="overview">
+  <section class="card quota">
+    <div class="heading"><h2>{{.Text.quota}}</h2><span>{{.Primary.Label}}</span></div>
+    {{with .Primary}}
+    <div class="gauge">
+      <svg viewBox="0 0 260 140" aria-hidden="true">
+        <path class="ticks" d="M4 132a126 126 0 0 1 252 0" pathLength="100" stroke-dasharray=".32 1.68"/>
+        <path class="track" d="M21 132a109 109 0 0 1 218 0"/>
+        {{if and .Quota.Available .Quota.RemainingPercentage}}<path class="fill" d="M21 132a109 109 0 0 1 218 0" pathLength="100" stroke-dasharray="{{.Quota.RemainingPercentage}} 100"/>{{end}}
+      </svg>
+      <div>{{if .Quota.Available}}<strong data-percent="{{.Quota.RemainingPercentage}}"></strong>{{$.Text.remaining}}{{else}}<strong>—</strong>{{$.Text.unknown}}{{end}}</div>
+    </div>
+    <div class="reset">{{if not .Quota.ResetTime.IsZero}}{{$.Text.reset}} <time data-reset="{{date .Quota.ResetTime}}"></time>{{else if not .ID}}{{$.Text.noAccount}}{{end}}</div>
+    <dl class="facts">
+      <div><dt>{{$.Text.session}}</dt><dd>{{if not .ReauthDueAt.IsZero}}<time data-due="{{date .ReauthDueAt}}"></time>{{else}}—{{end}}</dd></div>
+      <div><dt>{{$.Text.limits}}</dt><dd>{{if .ID}}{{.Limits}}{{else}}—{{end}}</dd></div>
+    </dl>
+    {{end}}
+  </section>
+  <section class="card activity" data-activity="{{.Activity}}">
+    <div class="heading">
+      <h2 id="period"></h2>
+      <div class="seg" role="group" aria-labelledby="period">
+        <button data-window="24h">{{.Text.day}}</button><button data-window="7d">{{.Text.week}}</button>
+      </div>
+    </div>
+    <dl class="stats" aria-live="polite">
+      <div><dt>{{.Text.requests}}</dt><dd id="requests"></dd></div>
+      <div><dt>{{.Text.tokens}}</dt><dd id="tokens"></dd></div>
+      <div><dt>{{.Text.hit}}</dt><dd id="hit"></dd></div>
+    </dl>
+    <div id="plot" role="group" aria-label="{{.Text.byModel}}"></div>
+    <div id="legend"></div>
+  </section>
+</div>
+<div class="heading accounts">
+  <h2>{{.Text.accounts}} <span>{{len .Rows}}</span></h2>
+  {{if and .Sync .Rows}}<button role="switch" aria-checked="{{.Rotate}}" data-act="rotate">{{.Text.rotate}}<span></span></button>{{end}}
+</div>
+<div class="card list">
+  {{range .Rows}}
+  <article data-id="{{.ID}}" data-label="{{.Label}}" data-note="{{.Note}}" data-active="{{.ActiveInPi}}" data-disabled="{{.Disabled}}">
+    <div class="identity">
+      <h3>{{.Label}}</h3>
+      {{if .Disabled}}<span class="badge">{{$.Text.disabled}}</span>
+      {{else if or .ReauthExpired .Quota.AuthRejected}}<span class="badge warning">{{$.Text.expired}}</span>
+      {{else if .CoolingDown}}<span class="badge warning">{{$.Text.cooling}}</span>
+      {{else if and .ActiveInPi $.Sync}}<span class="badge active">{{$.Text.active}}</span>
+      {{else if $.Bridge}}<span class="badge active">{{$.Text.serving}}</span>
+      {{else}}<span class="badge">{{$.Text.standby}}</span>{{end}}
+      {{if not .ReauthDueAt.IsZero}}<time data-due="{{date .ReauthDueAt}}" {{if .ReauthWarning}}class="warning"{{end}}></time>{{end}}
+    </div>
+    <div class="meter">
+      {{if .Quota.Available}}
+        <div class="rail"><div style="width:{{.Quota.RemainingPercentage}}%"></div></div>
+        <b data-percent="{{.Quota.RemainingPercentage}}"></b>
+        {{if .Quota.ModelUsages}}<div class="shares" aria-label="{{$.Text.share}}">{{range .Quota.ModelUsages}}<span data-model="{{.ModelID}}"><span data-percent="{{.UsedPercentage}}"></span></span>{{end}}</div>{{end}}
+      {{else}}{{$.Text.unknown}}{{end}}
+    </div>
+    <div class="tools">
+      {{if and $.Sync (not .ActiveInPi) (not .Disabled) (not .ReauthExpired) (not .Quota.AuthRejected)}}<button data-act="activate">{{$.Text.activate}}</button>{{end}}
+      {{if .CoolingDown}}<button data-act="resume">{{$.Text.resume}}</button>{{end}}
+      {{if $.Runtime.Ready}}<button data-act="login">{{$.Text.relogin}}</button>{{end}}
+      <button data-act="refresh" aria-label="{{$.Text.refresh}}" title="{{$.Text.refresh}}">{{template "refresh"}}</button>
+      <button data-act="edit" aria-label="{{$.Text.edit}}" title="{{$.Text.edit}}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 16-1 5 5-1L21 7l-4-4zM14 6l4 4"/></svg></button>
+      <button data-act="remove" aria-label="{{$.Text.remove}}" title="{{$.Text.remove}}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18m-12 0V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/></svg></button>
+    </div>
+  </article>
+  {{else}}<p class="empty">{{.Text.noAccount}}</p>{{end}}
+</div>

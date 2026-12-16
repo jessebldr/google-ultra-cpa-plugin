@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jessebldr/google-ultra-cpa-plugin/internal/ultraadapter"
 	"github.com/jessebldr/google-ultra-cpa-plugin/internal/ultravault"
 )
 
@@ -158,9 +159,28 @@ type AccountTelemetry struct {
 	LastErrorSnippet    string                  `json:"last_error_snippet,omitempty"`
 }
 
-// Summary aggregates fleet-wide and per-account telemetry across Mode B bridge calls and Mode A/B Pi .jsonl sessions.
+// ActivityBucket counts requests by physical model, including failed attempts.
+type ActivityBucket struct {
+	Start    time.Time        `json:"start"`
+	Requests map[string]int64 `json:"requests"`
+}
+
+func newSeries(startMs, stepMs int64, count int) []ActivityBucket {
+	buckets := make([]ActivityBucket, count)
+	for i := range buckets {
+		buckets[i] = ActivityBucket{Start: time.UnixMilli(startMs + int64(i)*stepMs).UTC(), Requests: make(map[string]int64)}
+	}
+	return buckets
+}
+
+// Activity contains only fleet counts, never account identifiers or error snippets.
+type Activity struct {
+	Fleet  map[string]WindowBucket     `json:"fleet"`
+	Series map[string][]ActivityBucket `json:"series"`
+}
+
 type Summary struct {
-	Fleet          map[string]WindowBucket     `json:"fleet"`
+	Activity
 	ModelsMonth    []ModelAggregate            `json:"models_month"`
 	ByAccount      map[string]AccountTelemetry `json:"by_account"`
 	IndexedPiFiles int                         `json:"indexed_pi_files"`
@@ -295,6 +315,11 @@ func (c *Collector) Collect(snap ultravault.Snapshot, now time.Time) Summary {
 		"month": monthStartMs,
 	}
 
+	steps := map[string]int64{"24h": (2 * time.Hour).Milliseconds(), "7d": (24 * time.Hour).Milliseconds()}
+	series := make(map[string][]ActivityBucket, len(steps))
+	for id, step := range steps {
+		series[id] = newSeries(cutoffs[id], step, int((nowMs-cutoffs[id])/step))
+	}
 	fleet := initWindowMap()
 	fleetModels := make(map[string]*ModelAggregate)
 	byAcct := make(map[string]*AccountTelemetry, len(snap.Accounts))
@@ -320,6 +345,9 @@ func (c *Collector) Collect(snap ultravault.Snapshot, now time.Time) Summary {
 	}
 
 	ingest := func(ev usageEvent) {
+		if ev.tsMs > nowMs {
+			return
+		}
 		acctID := ev.accountID
 		if acctID == "" && ev.source == "pi" {
 			acctID = ultravault.AccountAt(snap.Activations, snap.Accounts, ev.tsMs)
@@ -349,6 +377,20 @@ func (c *Collector) Collect(snap ultravault.Snapshot, now time.Time) Summary {
 				if evTime.After(at.LastAuthErrorAt) {
 					at.LastAuthErrorAt = evTime
 					at.LastErrorSnippet = ev.errSnippet
+				}
+			}
+		}
+
+		if ev.tsMs >= cutoffs["7d"] {
+			_, model, ok := ultraadapter.ResolveModel(ev.model)
+			if !ok {
+				model = "other"
+			}
+			for id, buckets := range series {
+				if elapsed := ev.tsMs - cutoffs[id]; elapsed >= 0 {
+					// The rolling totals include both the cutoff and now.
+					i := min(int(elapsed/steps[id]), len(buckets)-1)
+					buckets[i].Requests[model]++
 				}
 			}
 		}
@@ -400,7 +442,7 @@ func (c *Collector) Collect(snap ultravault.Snapshot, now time.Time) Summary {
 	}
 
 	return Summary{
-		Fleet:          fleet,
+		Activity:       Activity{Fleet: fleet, Series: series},
 		ModelsMonth:    sortedModels(fleetModels),
 		ByAccount:      outAccts,
 		IndexedPiFiles: len(c.piFiles),

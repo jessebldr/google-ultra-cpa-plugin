@@ -23,15 +23,7 @@ const (
 )
 
 func handleUsageShell() ([]byte, error) {
-	body := strings.ReplaceAll(shellBodyHTML, logoPlaceholderToken, pluginLogoDataURI())
-	page := newShellPage("Google Ultra Usage", panelBaseCSS, shellClientScript, body)
-	return shellResponse(page)
-}
-
-func handleLoginShell() ([]byte, error) {
-	body := strings.ReplaceAll(shellBodyHTML, logoPlaceholderToken, pluginLogoDataURI())
-	page := newShellPage("Sign in to Google AI Ultra", panelBaseCSS, shellClientScript, body)
-	return shellResponse(page)
+	return shellResponse(newShellPage("Google AI Ultra", panelBaseCSS, shellClientScript, shellBodyHTML))
 }
 
 func handleStatusRoute() ([]byte, error) {
@@ -71,6 +63,10 @@ func handleUsageViewRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		return jsonErrorResponse(http.StatusInternalServerError, err.Error())
 	}
 
+	if req.Query.Get("format") == "json" {
+		return marshalJSONResp(ctrl.telemetry.Collect(snap, now).Activity)
+	}
+
 	// Fetch live quota in parallel across accounts (with panic containment per goroutine).
 	quotas := make(map[string]ultratelemetry.AccountQuota, len(snap.Accounts))
 	if rtStatus.Ready && len(snap.Accounts) > 0 {
@@ -96,23 +92,8 @@ func handleUsageViewRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 
 	telem := ctrl.telemetry.Collect(snap, now)
 
-	// Run auto-rotation check when enabled so 0% quota / 429 / 7-day expiry fails over automatically!
 	if snap.AutoRotate && snap.SyncNativePi && len(snap.Accounts) >= 2 {
-		signals := make(map[string]ultravault.RotationSignal, len(snap.Accounts))
-		for _, acc := range snap.Accounts {
-			q := quotas[acc.ID]
-			at := telem.ByAccount[acc.ID]
-			signals[acc.ID] = ultravault.RotationSignal{
-				HasUpstreamQuota:    q.Available,
-				RemainingPercentage: q.RemainingPercentage,
-				QuotaResetAt:        q.ResetTime,
-				AuthRejected:        q.AuthRejected,
-				ObservedAllowanceAt: at.LastAllowance429At,
-				AllowanceResetAt:    at.AllowanceResetUntil,
-				ObservedBurst429At:  at.LastBurst429At,
-				ObservedAuthErrAt:   at.LastAuthErrorAt,
-			}
-		}
+		signals := buildRotationSignals(snap.Accounts, quotas, telem)
 		if rotatedTo, _, rotErr := ctrl.vault.EvaluateAutoRotate(
 			signals,
 			ultraadapter.PiModelsStoreCatalogJSON(rtStatus.Models),
@@ -122,7 +103,7 @@ func handleUsageViewRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		}
 	}
 
-	html := renderUsageDashboardHTML(dashboardViewData{
+	html, err := renderUsageDashboardHTML(dashboardViewData{
 		Now:       now,
 		Lang:      lang,
 		Runtime:   rtStatus,
@@ -130,6 +111,9 @@ func handleUsageViewRoute(req pluginapi.ManagementRequest) ([]byte, error) {
 		Quotas:    quotas,
 		Telemetry: telem,
 	})
+	if err != nil {
+		return jsonErrorResponse(http.StatusInternalServerError, err.Error())
+	}
 	return okEnvelope(pluginapi.ManagementResponse{
 		StatusCode: http.StatusOK,
 		Headers: http.Header{

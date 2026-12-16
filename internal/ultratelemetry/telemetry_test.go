@@ -10,6 +10,44 @@ import (
 	"github.com/jessebldr/google-ultra-cpa-plugin/internal/ultravault"
 )
 
+func TestRollingSeriesBoundaries(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 34, 56, 789000000, time.UTC)
+	c := NewCollector(nil)
+	for _, event := range []struct {
+		age   time.Duration
+		model string
+	}{
+		{7*24*time.Hour + time.Millisecond, "too-old"},
+		{7 * 24 * time.Hour, "gemini-4-carbon"},
+		{24 * time.Hour, "gemini-flash-lite-latest"},
+		{22 * time.Hour, "google-ai-ultra/gemini-4-neon"},
+		{time.Millisecond, "unknown"},
+		{0, "gemini-4-hydrogen"},
+		{-time.Millisecond, "future"},
+	} {
+		c.RecordBridgeCall("test", event.model, 1, 0, 1, 0, 2, "", "", time.Time{}, now.Add(-event.age))
+	}
+	summary := c.Collect(ultravault.Snapshot{}, now)
+	day, week := summary.Series["24h"], summary.Series["7d"]
+	if len(day) != 12 || len(week) != 7 || !day[0].Start.Equal(now.Add(-24*time.Hour)) || !week[0].Start.Equal(now.Add(-7*24*time.Hour)) {
+		t.Fatalf("wrong rolling windows: %+v", summary.Series)
+	}
+	if day[0].Requests["gemini-3.5-flash-lite"] != 1 || day[1].Requests["gemini-4-neon"] != 1 || day[11].Requests["other"] != 1 || day[11].Requests["gemini-4-hydrogen"] != 1 || week[0].Requests["gemini-4-carbon"] != 1 {
+		t.Fatalf("wrong bucket assignment: %+v", summary.Series)
+	}
+	for id, expected := range map[string]int64{"24h": 4, "7d": 5} {
+		var total int64
+		for _, bucket := range summary.Series[id] {
+			for _, count := range bucket.Requests {
+				total += count
+			}
+		}
+		if total != expected || total != summary.Fleet[id].Requests {
+			t.Fatalf("%s: got %d chart requests and %d fleet requests, want %d", id, total, summary.Fleet[id].Requests, expected)
+		}
+	}
+}
+
 func TestConservativeQuotaParsingAndIncrementalPiPlusBridgeTelemetry(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
@@ -59,6 +97,13 @@ func TestConservativeQuotaParsingAndIncrementalPiPlusBridgeTelemetry(t *testing.
 	w1m := sum1.Fleet["1m"]
 	if w1m.Requests != 2 || w1m.PiDirectCalls != 1 || w1m.BridgeCalls != 1 || w1m.ThoughtTokens != 25 || w1m.OutputTokens != 120 {
 		t.Fatalf("unexpected merged 1m telemetry: %+v", w1m)
+	}
+
+	if last := sum1.Series["24h"][11].Requests; last["gemini-4-carbon"] != 1 || last["gemini-4-neon"] != 1 {
+		t.Fatalf("missing Pi or bridge event: %v", last)
+	}
+	if day := sum1.Fleet["24h"]; day.InputTokens != 320 || day.CachedTokens != 50 {
+		t.Fatalf("expected cache hit ratio 50/320, got %+v", day)
 	}
 
 	// 3. In-place session rewrite with identical byte size and identical mtime must still re-read via header hash!
