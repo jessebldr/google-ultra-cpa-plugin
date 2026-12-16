@@ -60,8 +60,8 @@ jobs:
             'GOCSPX-[A-Za-z0-9_-]+',
             '[0-9]{10,}-[A-Za-z0-9_]+\.apps\.googleusercontent\.com',
             'PI_GOOGLE_AI_ULTRA_CLIENT',
-            'shopiflame',
-            '/home/jesse',
+            '/home/[A-Za-z0-9_.-]+/\.room-seats',
+            '/Users/[A-Za-z0-9_.-]+/\.room-seats',
             '(?i)(refresh[_-]?token|client[_-]?secret|access[_-]?token)\s*[=:]\s*["'']?[A-Za-z0-9_./+=-]{40,}'
           )
           $trackedFiles = git ls-files | Where-Object { $_ -ne 'go.sum' -and $_ -ne '.github/workflows/google-ultra-plugin.yml' -and (Test-Path -LiteralPath $_) }
